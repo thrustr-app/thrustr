@@ -8,6 +8,7 @@ interface base {
 
 world plugin {
     import cache;
+    import download;
     import kv-store;
 
     export base;

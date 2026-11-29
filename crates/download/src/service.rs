@@ -250,12 +250,9 @@ impl Inner {
         let saved = match outcome {
             Some(Ok(())) => {
                 info!(%id, "download finished");
-                let scratch = dir.clone();
-                if let Err(error) = self
-                    .blocking(move |_| Ok(dirs::remove_scratch(&scratch)?))
-                    .await
-                {
-                    warn!(%id, dir = %dir.display(), %error, "failed to remove the scratch dir");
+                let removed = self.blocking(move |_| Ok(dirs::remove_scratch(&dir)?));
+                if let Err(error) = removed.await {
+                    warn!(%id, %error, "failed to delete what the download kept to resume");
                 }
                 self.blocking(move |inner| inner.remove(id)).await
             }

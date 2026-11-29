@@ -1,7 +1,7 @@
 use crate::{game::GameId, id::Id};
 use anyhow::Result;
 use std::{fmt, path::PathBuf};
-use strum::{AsRefStr, Display, EnumDiscriminants, EnumString};
+use strum::{Display, EnumDiscriminants, EnumString, IntoStaticStr};
 
 pub type DownloadId = Id<Download>;
 
@@ -13,7 +13,7 @@ pub struct Download {
     pub target_dir: PathBuf,
     pub install_size: Option<u64>,
     pub download_size: Option<u64>,
-    pub phase: DownloadPhase,
+    pub phase: Option<DownloadPhase>,
     pub error: Option<String>,
 }
 
@@ -33,14 +33,11 @@ pub struct PhaseProgress {
     pub total: Option<u64>,
 }
 
-#[derive(EnumDiscriminants, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[strum_discriminants(name(DownloadPhaseKind), derive(AsRefStr, Display, EnumString))]
+#[derive(EnumDiscriminants, Debug, Clone, Copy, PartialEq, Eq)]
+#[strum_discriminants(name(DownloadPhaseKind), derive(Display, EnumString, IntoStaticStr))]
 #[strum_discriminants(strum(serialize_all = "lowercase"))]
 pub enum DownloadPhase {
-    #[default]
-    Preparing,
     Downloading(PhaseProgress),
-    Installing(PhaseProgress),
     Verifying(PhaseProgress),
     Finalizing,
 }
@@ -52,10 +49,8 @@ impl DownloadPhase {
 
     pub fn progress(&self) -> Option<PhaseProgress> {
         match *self {
-            Self::Downloading(progress)
-            | Self::Installing(progress)
-            | Self::Verifying(progress) => Some(progress),
-            Self::Preparing | Self::Finalizing => None,
+            Self::Downloading(progress) | Self::Verifying(progress) => Some(progress),
+            Self::Finalizing => None,
         }
     }
 }

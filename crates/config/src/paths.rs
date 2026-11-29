@@ -7,6 +7,10 @@ use thiserror::Error;
 
 static PROJECT_DIRS: OnceLock<ProjectDirs> = OnceLock::new();
 static BASE_DIRS: OnceLock<BaseDirs> = OnceLock::new();
+
+pub const DOWNLOAD_STATE_DIR: &str = ".thrustr";
+pub const DOWNLOAD_SCRATCH_DIR: &str = ".tdownload";
+
 const DB_NAME: &str = "thrustr.db";
 
 pub fn data_dir() -> &'static Path {

@@ -65,14 +65,12 @@ impl PluginManager {
 
     pub async fn load_plugin(&self, path: PathBuf, link: ComponentLink) -> Result<Plugin> {
         let engine = self.engine.clone();
-        let (manifest, icon, component, data_dir) = self
+        let (manifest, icon, component) = self
             .tokio_handle
             .spawn_blocking(move || -> Result<_> {
                 let (manifest, wasm_bytes, icon) = read_plugin_archive(&path)?;
-                let id = manifest.plugin.id.as_str();
-                let data_dir = plugin_data_dir().join(id);
-                let component = load_component(&engine, id, &wasm_bytes)?;
-                Ok((manifest, icon, component, data_dir))
+                let component = load_component(&engine, manifest.plugin.id.as_str(), &wasm_bytes)?;
+                Ok((manifest, icon, component))
             })
             .await??;
 
@@ -93,7 +91,7 @@ impl PluginManager {
             tokio_handle: self.tokio_handle.clone(),
             http_client: self.http_client.clone(),
             link,
-            data_dir,
+            data_dir: plugin_data_dir().join(info.id.as_str()),
             cache: PluginCache::new(),
             config_schema: config_schema.clone(),
         });

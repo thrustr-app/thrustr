@@ -10,8 +10,16 @@ mod wit {
     bindgen!({
         path: "../pdk/wit",
         world: "plugin-host",
+        imports: {
+            "thrustr:plugin/download.[static]installer.install": trappable,
+            "thrustr:plugin/download.[static]installer.inspect": trappable,
+            "thrustr:plugin/download.[method]installer.next": async | store | trappable,
+            "thrustr:plugin/download.[method]installer.feed": async | store | trappable,
+            "thrustr:plugin/download.[method]installer.info": trappable,
+        },
         with: {
             "thrustr:plugin/download.reporter": crate::plugin::Reporter,
+            "thrustr:plugin/download.installer": crate::plugin::Installer,
         },
     });
 

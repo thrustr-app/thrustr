@@ -1,11 +1,12 @@
 use crate::{
     plugin::{
         PluginRuntime,
-        host::{FsState, FsView, OutboundHttp, QueuedFds, Writer},
+        host::{DownloadMount, FsState, FsView, Installers, OutboundHttp, QueuedFds, Writer},
     },
     wit::thrustr::plugin::types::Host,
 };
 use domain::download::DownloadReporter;
+use download::install::Root;
 use std::{fs, path::PathBuf, sync::Arc};
 use wasmtime::{StoreLimits, StoreLimitsBuilder, component::HasData, error::Context};
 use wasmtime_wasi::{
@@ -22,7 +23,8 @@ pub const DATA_MOUNT: &str = "/data";
 
 pub struct PluginState {
     pub runtime: Arc<PluginRuntime>,
-    pub reporter: Option<Arc<dyn DownloadReporter>>,
+    pub download: Option<DownloadMount>,
+    pub installers: Installers,
     pub limits: StoreLimits,
     ctx: WasiCtx,
     http_ctx: WasiHttpCtx,
@@ -42,6 +44,7 @@ impl PluginState {
         runtime: Arc<PluginRuntime>,
         download: Option<DownloadCall>,
         writer: Writer,
+        installers: Installers,
     ) -> wasmtime::Result<Self> {
         let mut ctx = WasiCtx::builder();
         ctx.inherit_stdout()
@@ -59,12 +62,14 @@ impl PluginState {
                 .with_context(|| format!("failed to open data directory {}", data_dir.display()))?;
         }
 
-        let reporter = match download {
+        let (reporter, download) = match download {
             Some(download) => {
                 ctx.preopened_dir(&download.dir, DOWNLOAD_MOUNT, FsPerms::ReadWrite)?;
-                Some(download.reporter)
+                let root = Root::open(&download.dir)?;
+                let mount = DownloadMount::new(root, download.reporter.clone());
+                (Some(download.reporter), Some(mount))
             }
-            None => None,
+            None => (None, None),
         };
 
         Ok(Self {
@@ -73,12 +78,13 @@ impl PluginState {
             hooks: OutboundHttp::new(
                 runtime.http_client.clone(),
                 runtime.allowed_hosts.clone(),
-                reporter.clone(),
+                reporter,
             ),
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new().memory_size(MAX_MEMORY).build(),
             runtime,
-            reporter,
+            download,
+            installers,
             writer,
             queued_fds: QueuedFds::default(),
         })

@@ -83,6 +83,7 @@ async fn writes_elsewhere_are_not_merged() {
         &[(0, Offset(10), 5), (0, Offset(0), 10)],
         &[(0, Offset(0), MAX_MERGED), (0, Offset(max), 1)],
     ];
+
     for &writes in separate {
         let lens: Vec<_> = writes.iter().map(|&(_, _, len)| len).collect();
         check_merged(writes, &lens).await;
@@ -412,6 +413,7 @@ async fn calls_on_a_file_wait_for_its_writes_only() {
             // Waits once the file is open.
             Call::Open(root, name, OpenFlags::TRUNCATE)
         });
+
         // The same file through another descriptor is the same file.
         for (held, waits) in [(&game, true), (&game_again, true), (&other, false)] {
             let held = fs.file(held);
@@ -543,6 +545,7 @@ async fn opening_works_like_stock_wasi() {
 
     h.run(async |fs, roots| {
         let stock = stock(fs.0);
+
         // With a write queued, truncating waits for the file's writes instead.
         for held_write in [false, true] {
             for dir in [&probe.download, &probe.data] {
@@ -554,6 +557,7 @@ async fn opening_works_like_stock_wasi() {
                     }
                 }
             }
+
             let _paused = held_write.then(|| probe.hold_a_write(&held));
             for mount in [
                 (&roots.download, probe.download.as_path()),
@@ -582,14 +586,7 @@ async fn opening_through_a_junction_works_like_stock_wasi() {
     let mut h = Harness::new(&[]);
     let probe = h.probe();
     let outside = TempDir::new().unwrap();
-    let junction = |link: &Path, target: &Path| {
-        let mklink = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([link, target])
-            .output()
-            .unwrap();
-        assert!(mklink.status.success(), "{mklink:?}");
-    };
+    let junction = |link: &Path, target: &Path| platform::testing::junction(target, link).unwrap();
     let mut targets = Vec::new();
     for (root, mount) in [(&probe.download, "download"), (&probe.data, "data")] {
         for side in ["stock", "view"] {
@@ -628,6 +625,7 @@ async fn opening_through_a_junction_works_like_stock_wasi() {
         }
     })
     .await;
+
     for target in targets {
         let entries: Vec<_> = fs::read_dir(&target).unwrap().map(Result::unwrap).collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
@@ -723,6 +721,7 @@ async fn symlinks_never_point_outside() {
             );
             assert!(!probe.data.join(&link).is_symlink(), "{target}");
         }
+
         for (i, target) in ["sub", "sub/game.bin", "./sub", "..x"]
             .into_iter()
             .enumerate()
@@ -818,6 +817,7 @@ async fn data_calls_never_wait_for_queued_writes() {
     for name in ["state.json", "old.tmp", "trash.bin"] {
         fs::write(probe.data.join(name), name).unwrap();
     }
+
     h.run(async |fs, roots| {
         let data = &roots.data;
         let game = fs.open(&roots.download, "game.bin", OpenFlags::empty());
@@ -983,6 +983,7 @@ fn a_dropped_read_stream_closes_its_file() {
                     stream.close(&mut store).unwrap();
                     result.close(&mut store).unwrap();
                 });
+
                 fs.close(game);
                 let still_open = opened.upgrade().is_some();
                 (still_open, fs::remove_file(probe.download.join("game.bin")))
@@ -1058,6 +1059,7 @@ fn random_op(rng: &mut StdRng, open: usize) -> Op {
             truncate: rng.random_bool(0.2),
         };
     }
+
     let fd = rng.random_range(0..open);
     let at = rng.random_range(0..300_000);
     match rng.random_range(0..16) {
@@ -1199,6 +1201,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
                         if truncate {
                             oflags |= OpenFlags::TRUNCATE;
                         }
+
                         let fd = pacer
                             .run(fs.open(root, name, oflags))
                             .await
@@ -1240,6 +1243,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
                         let read = input.blocking_read(len as usize);
                         let data = pacer.run(read).await.expect(&context);
                         let data = data.unwrap_or_default();
+
                         let contents = &model[name];
                         let start = (at as usize).min(contents.len());
                         let end = (at + len).min(contents.len() as u64) as usize;
@@ -1328,6 +1332,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
                         if !model.contains_key(name) {
                             continue;
                         }
+
                         for (_, fd) in fds.extract_if(.., |(open, _)| *open == name) {
                             fs.close(fd);
                         }
@@ -1337,6 +1342,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
                         model.remove(name);
                     }
                 }
+
                 ops.push(context);
             }
 
@@ -1347,6 +1353,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
             for (_, fd) in fds {
                 fs.close(fd);
             }
+
             waits
         })
         .await;
@@ -1359,6 +1366,7 @@ async fn check_random_ops(seed: u64, count: usize, mode: Mode, slow: bool) -> us
             ops.join("\n")
         );
     }
+
     assert_eq!(probe.disk.landed(), written, "seed {seed}");
     waits
 }
@@ -1435,6 +1443,7 @@ impl DownloadReporter for Disk {
         state.writes.push(bytes);
         state.holding = true;
         self.changed.notify_all();
+
         let mut state = self
             .changed
             .wait_while(state, |state| state.paused)
@@ -1525,6 +1534,7 @@ impl Harness {
                 None => fs::write(download.path().join(entry), entry).unwrap(),
             }
         }
+
         let data = TempDir::new().unwrap();
         let inline = mode == Mode::Inline;
         let mut ctx = WasiCtx::builder();
@@ -1542,6 +1552,7 @@ impl Harness {
             queued: QueuedFds::default(),
             inline,
         };
+
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         let engine = Engine::new(&config).unwrap();
@@ -1574,6 +1585,7 @@ impl Harness {
                 let i = dirs.iter().position(|(_, name)| name == mount).unwrap();
                 dirs.remove(i).0
             };
+
             let roots = Roots {
                 download: root(DOWNLOAD_MOUNT),
                 data: root(DATA_MOUNT),
@@ -1641,6 +1653,7 @@ impl Probe {
         let landed = self.disk.landed();
         fs.write(fd, Some(0), "a").await.unwrap();
         self.writer.drain().await.unwrap();
+
         let was_queued = self.disk.landed() > landed;
         assert_eq!(was_queued, queued, "{name} was queued: {was_queued}");
     }
@@ -1805,6 +1818,7 @@ impl Plugin<'_> {
         let fs = self.0;
         let no_flags = PathFlags::empty();
         let unchanged = || NewTimestamp::NoChange;
+
         let result = match *call {
             Call::Read(fd) => return self.input(fd, 0).blocking_read(10).await.map(drop),
             Call::Open(dir, path, oflags) => {
@@ -1859,6 +1873,7 @@ impl Plugin<'_> {
             }
             Call::Unlink(dir, path) => Fs::unlink_file_at(fs, borrow(dir), path.into()).await,
         };
+
         result.map_err(code)
     }
 }

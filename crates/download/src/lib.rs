@@ -1,4 +1,5 @@
 mod dirs;
+pub mod install;
 mod service;
 mod state;
 mod throughput;

@@ -8,6 +8,7 @@ plugin:
   allowed-hosts:
     - api.itch.io
     - "*.r2.cloudflarestorage.com"
+    - "*.itch.zone"
 
 config:
   sections:

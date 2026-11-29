@@ -156,8 +156,8 @@ impl DownloadState {
         let Some(download) = self.get_mut(id) else {
             return false;
         };
-        let changed = download.phase != phase;
-        download.phase = phase;
+        let changed = download.phase != Some(phase);
+        download.phase = Some(phase);
         changed
     }
 
@@ -173,7 +173,7 @@ impl DownloadState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::download::{DownloadPhaseKind, PhaseProgress};
+    use domain::download::PhaseProgress;
 
     #[derive(Debug, Clone, Copy)]
     enum Op {
@@ -199,7 +199,7 @@ mod tests {
             target_dir: format!("/games/{id}").into(),
             install_size: None,
             download_size: None,
-            phase: DownloadPhase::Preparing,
+            phase: None,
             error: None,
         }
     }
@@ -273,10 +273,10 @@ mod tests {
                     }
                     _ => String::new(),
                 };
-                let progress = match (d.phase.kind(), d.phase.progress()) {
-                    (DownloadPhaseKind::Preparing, _) => String::new(),
-                    (kind, None) => format!("({kind:?})"),
-                    (kind, Some(PhaseProgress { processed, total })) => {
+                let progress = match d.phase.map(|phase| (phase.kind(), phase.progress())) {
+                    None => String::new(),
+                    Some((kind, None)) => format!("({kind:?})"),
+                    Some((kind, Some(PhaseProgress { processed, total }))) => {
                         let total = total.map_or("?".to_string(), |total| total.to_string());
                         format!("({kind:?} {processed}/{total})")
                     }
@@ -392,8 +392,8 @@ mod tests {
         PhaseProgress { processed, total }
     }
 
-    fn installing(id: u64) -> Op {
-        Report(id, DownloadPhase::Installing(progress(10, Some(20))))
+    fn verifying(id: u64) -> Op {
+        Report(id, DownloadPhase::Verifying(progress(10, Some(20))))
     }
 
     fn downloading(id: u64) -> Op {
@@ -487,24 +487,24 @@ mod tests {
 
     #[test]
     fn progress_is_recorded_for_the_download_it_belongs_to() {
-        check(&[Push(1), Push(2), installing(1)], ">1(Installing 10/20) 2");
-        check(&[Push(1), Push(2), installing(2)], ">1 2(Installing 10/20)");
+        check(&[Push(1), Push(2), verifying(1)], ">1(Verifying 10/20) 2");
+        check(&[Push(1), Push(2), verifying(2)], ">1 2(Verifying 10/20)");
         // A run publishes its last progress after it stopped.
         check(
-            &[Push(1), Pause, installing(1)],
-            "paused: >1(Installing 10/20)",
+            &[Push(1), Pause, verifying(1)],
+            "paused: >1(Verifying 10/20)",
         );
     }
 
     #[test]
     fn the_last_progress_is_kept_after_stopping() {
         check(
-            &[Push(1), installing(1), Pause],
-            "paused: >1(Installing 10/20)",
+            &[Push(1), verifying(1), Pause],
+            "paused: >1(Verifying 10/20)",
         );
         check(
-            &[Push(1), Push(2), installing(1), Move(2, 0)],
-            ">2 1(Installing 10/20)",
+            &[Push(1), Push(2), verifying(1), Move(2, 0)],
+            ">2 1(Verifying 10/20)",
         );
     }
 
@@ -514,15 +514,15 @@ mod tests {
             &[
                 Push(1),
                 Report(1, DownloadPhase::Downloading(progress(40, Some(80)))),
-                Report(1, DownloadPhase::Installing(progress(10, None))),
+                Report(1, DownloadPhase::Verifying(progress(10, None))),
             ],
-            ">1(Installing 10/?)",
+            ">1(Verifying 10/?)",
         );
     }
 
     #[test]
     fn repeating_an_update_is_not_a_change() {
-        for op in [installing(1), downloading(1), Fail(1)] {
+        for op in [verifying(1), downloading(1), Fail(1)] {
             check_changes(&[Push(1)], op, true);
             check_changes(&[Push(1), op], op, false);
         }

@@ -1,6 +1,7 @@
-use crate::plugin::{state::DOWNLOAD_MOUNT, windows};
+use crate::plugin::state::DOWNLOAD_MOUNT;
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
+use platform::fs::{At, FileId, read_at, write_at};
 use std::{
     collections::HashSet,
     fs::File,
@@ -9,7 +10,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
 };
-use sys::{At, read_at, write_at};
 use tokio::sync::oneshot;
 use wasmtime::{
     AsContextMut, StoreContextMut,
@@ -33,9 +33,7 @@ use wasmtime_wasi::{
         filesystem::{FilesystemError as FsError, FilesystemResult as FsResult},
     },
 };
-use writer::FileId;
 
-mod sys;
 mod writer;
 
 pub use writer::Writer;
@@ -351,6 +349,7 @@ impl<U: FsState> HostDescriptorWithStore<U> for Fs {
         if let Some(writer) = queue_of(store, &fd) {
             writer.drain().await?;
         }
+
         Stock::rename_at(&stock(store), fd, old_path, new_fd, new_path).await
     }
 
@@ -539,7 +538,8 @@ async fn may_have_writes<U: FsState>(
 }
 
 fn check_name(path: &str) -> FsResult<()> {
-    let invalid = |part| !matches!(part, "" | "." | "..") && !windows::is_plain_name(part);
+    let invalid =
+        |part| !matches!(part, "" | "." | "..") && !platform::fs::is_windows_plain_name(part);
     if cfg!(windows) && path.split(['/', '\\']).any(invalid) {
         return Err(ErrorCode::Invalid.into());
     }
@@ -547,8 +547,7 @@ fn check_name(path: &str) -> FsResult<()> {
 }
 
 fn check_symlink_target(target: &str) -> FsResult<()> {
-    let escapes = target.split(['/', '\\']).any(|part| part == "..");
-    if escapes || (cfg!(windows) && target.contains(':')) {
+    if !platform::fs::is_contained_symlink_target(target) {
         return Err(ErrorCode::NotPermitted.into());
     }
     Ok(())
@@ -610,7 +609,7 @@ impl FsView<'_> {
         oflags: OpenFlags,
         flags: DescriptorFlags,
     ) -> FsResult<Option<Resource<Descriptor>>> {
-        use windows::Disposition;
+        use platform::fs::{Disposition, open_file_beneath};
 
         let Descriptor::Dir(dir) = self.fs.table.get(fd)? else {
             return Ok(None);
@@ -643,12 +642,13 @@ impl FsView<'_> {
             (false, true, true) => Disposition::TruncateOrCreate,
         };
 
-        let Ok(file) = windows::open_file_beneath(&dir.dir, path, read, write, disposition) else {
+        let Ok(file) = open_file_beneath(&dir.dir, path, read, write, disposition) else {
             return Ok(None);
         };
         if truncate_after && file.set_len(0).is_err() {
             return Ok(None);
         }
+
         let mut open_mode = OpenMode::empty();
         open_mode.set(OpenMode::READ, read);
         open_mode.set(OpenMode::WRITE, write);
@@ -688,6 +688,7 @@ impl FileConsumer {
             let writer = writer.clone();
             self.waiting = Some(Box::pin(async move { writer.writable().await }));
         }
+
         ready!(poll_waiting(&mut self.waiting, cx));
         let len = self.write(data)?;
         self.at = self.at.after(len);
@@ -777,6 +778,7 @@ impl FileProducer {
             let (writer, file) = (writer.clone(), self.file.clone());
             self.waiting = Some(Box::pin(async move { writer.drain_file(&file).await }));
         }
+
         ready!(poll_waiting(&mut self.waiting, cx));
         if let Some(writer) = &self.writer {
             writer.check()?;
@@ -784,6 +786,7 @@ impl FileProducer {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+
         let len = read_at(&self.file, buf, self.position)?;
         self.position += len as u64;
         Poll::Ready(Ok(len))

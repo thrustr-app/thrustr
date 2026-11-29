@@ -1,6 +1,6 @@
-use super::sys::{At, write_at};
 use bytes::Bytes;
 use domain::download::DownloadReporter;
+use platform::fs::{At, FileId, write_at};
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
@@ -39,6 +39,7 @@ impl Writer {
         if let Some(&(_, id)) = ids.get(&key) {
             return Ok(id);
         }
+
         let id = FileId::of(file)?;
         ids.retain(|_, (file, _)| file.strong_count() > 0);
         ids.insert(key, (Arc::downgrade(file), id));
@@ -109,6 +110,7 @@ impl Writer {
         }
         let start = self.modify(|queue| -> io::Result<bool> {
             queue.check()?;
+            // So a write past the largest offset fails alone instead of failing the queue.
             at.check_fits(data.len())?;
             queue.queued_bytes += data.len();
             queue.writes.push_back(QueuedWrite { file, id, at, data });
@@ -134,6 +136,7 @@ impl Writer {
         let mut batch = Vec::new();
         let mut merged = Vec::new();
         let mut landed = None;
+
         loop {
             let len = self.modify(|queue| {
                 if let Some((len, result)) = landed.take() {
@@ -159,11 +162,13 @@ impl Writer {
                     write_at(&first.file, first.at, &merged)
                 }
             };
+
             // Closes unused files before waiters wake.
             batch.clear();
             if let (Ok(()), Some(reporter)) = (&result, &self.0.reporter) {
                 reporter.written(len as u64);
             }
+
             landed = Some((len, result));
         }
     }
@@ -242,6 +247,7 @@ impl Queue {
         };
         let mut len = first.data.len();
         batch.push(first);
+
         while let Some(next) = self.writes.front()
             && Arc::ptr_eq(&next.file, &batch[0].file)
             && next.at == batch[0].at.after(len)
@@ -251,34 +257,6 @@ impl Queue {
             batch.extend(self.writes.pop_front());
         }
         len
-    }
-}
-
-/// Identifies an open file across descriptors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileId {
-    device: u64,
-    index: u64,
-}
-
-impl FileId {
-    #[cfg(unix)]
-    fn of(file: &File) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        Ok(Self {
-            device: metadata.dev(),
-            index: metadata.ino(),
-        })
-    }
-
-    #[cfg(windows)]
-    fn of(file: &File) -> io::Result<Self> {
-        let info = winapi_util::file::information(file)?;
-        Ok(Self {
-            device: info.volume_serial_number(),
-            index: info.file_index(),
-        })
     }
 }
 

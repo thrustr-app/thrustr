@@ -1,25 +1,5 @@
 package thrustr:plugin@0.1.0;
 
-interface download {
-    /// Progress within a phase, in bytes.
-    record phase-progress {
-        processed: u64,
-        total: option<u64>,
-    }
-
-    variant download-phase {
-        preparing,
-        downloading(phase-progress),
-        installing(phase-progress),
-        verifying(phase-progress),
-        finalizing,
-    }
-
-    resource reporter {
-        report: func(phase: download-phase);
-    }
-}
-
 interface storefront {
     use types.{error, game, game-version, game-version-details};
     use download.{reporter};

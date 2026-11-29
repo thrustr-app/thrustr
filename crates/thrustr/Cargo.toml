@@ -16,6 +16,7 @@ event.workspace = true
 futures.workspace = true
 game.workspace = true
 net.workspace = true
+platform.workspace = true
 plugin.workspace = true
 runtime.workspace = true
 sqlite.workspace = true

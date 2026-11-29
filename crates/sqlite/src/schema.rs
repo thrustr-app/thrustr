@@ -70,7 +70,7 @@ diesel::table! {
         target_dir -> Text,
         install_size -> Nullable<BigInt>,
         download_size -> Nullable<BigInt>,
-        phase -> Text,
+        phase -> Nullable<Text>,
         processed -> BigInt,
         total -> Nullable<BigInt>,
         error -> Nullable<Text>,

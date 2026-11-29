@@ -6,7 +6,7 @@ use config::{logging, paths, tls};
 use gpui::{AppContext, CursorHideMode, TitlebarOptions, WindowDecorations, WindowOptions};
 use sqlite::SqliteStorage;
 use std::{fs, sync::Arc};
-use tracing::error;
+use tracing::{error, info, warn};
 use ui::{TRAFFIC_LIGHT_POSITION, UiProvider};
 
 mod adapters;
@@ -21,6 +21,12 @@ mod tokio;
 fn main() {
     let _guard = logging::init();
     tls::init();
+
+    match platform::process::raise_open_file_limit() {
+        Ok(Some((from, to))) => info!(from, to, "raised the open file limit"),
+        Ok(None) => {}
+        Err(error) => warn!(%error, "raising the open file limit failed"),
+    }
 
     let plugins_dir = paths::plugins_dir();
     if let Err(e) = fs::create_dir_all(&plugins_dir) {

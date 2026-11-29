@@ -61,6 +61,7 @@ impl TryFrom<ConfigSchemaDef> for ConfigSchema {
                 })
             })
             .collect::<Result<_, Error>>()?;
+
         Ok(Self::new(sections)?)
     }
 }
@@ -183,6 +184,7 @@ impl TryFrom<ComboboxFieldDef> for ComboboxField {
             );
             Self::single(def.id, def.label, options, default)?
         };
+
         field.description = def.description;
         field.placeholder = def.placeholder;
         field.required = def.required;
@@ -286,7 +288,8 @@ mod tests {
             "a list of options or `dynamic`",
         );
         check_error(
-            "{auth: {elements: [{type: combobox, id: k, label: K, default: [a],              options: dynamic}]}}",
+            "{auth: {elements: [{type: combobox, id: k, label: K, default: [a], \
+             options: dynamic}]}}",
             "`k` cannot have defaults when its options are dynamic",
         );
         check_error(

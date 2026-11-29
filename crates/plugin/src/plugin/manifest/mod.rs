@@ -1,5 +1,5 @@
-use super::windows::is_device_name;
 use domain::component::{ConfigSchema, LoginForm};
+use platform::fs::is_windows_device_name;
 use semver::Version;
 use serde::Deserialize;
 use std::fmt;
@@ -69,7 +69,8 @@ impl TryFrom<String> for PluginId {
         if !(id.starts_with(alphanumeric) && id.ends_with(alphanumeric)) {
             return Err(InvalidId::Ends);
         }
-        if is_device_name(&id) {
+        // Checked on Unix too for plugin portability.
+        if is_windows_device_name(&id) {
             return Err(InvalidId::Reserved);
         }
 

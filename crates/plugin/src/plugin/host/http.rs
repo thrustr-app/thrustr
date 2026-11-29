@@ -17,6 +17,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Instant, Sleep},
 };
+use tracing::warn;
 use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -65,6 +66,10 @@ impl WasiHttpHooks for OutboundHttp {
         _fut: IoFuture,
     ) -> SendRequestFuture {
         if !self.allowed_hosts.is_allowed(request.uri().host()) {
+            warn!(
+                host = request.uri().host(),
+                "denied a request to a host outside the allowed list"
+            );
             return Box::new(async { Err(Error::HttpRequestDenied) });
         }
 

@@ -96,7 +96,7 @@ impl Downloads {
             "Failed"
         } else if is(self.state.running()) {
             match self.state.activity() {
-                Some(Activity::Downloading) => phase_label(&download.phase),
+                Some(Activity::Downloading) => download.phase.map_or("Preparing", phase_label),
                 Some(Activity::WaitingForStorefront) => "Waiting for the storefront",
                 Some(Activity::WaitingForConnection) => "Waiting for a connection",
                 Some(Activity::Retrying) => "Retrying",
@@ -134,7 +134,7 @@ impl Downloads {
             .cloned()
             .unwrap_or_default();
 
-        let progress = download.phase.progress();
+        let progress = download.phase.and_then(|phase| phase.progress());
         let meter = match progress {
             Some(PhaseProgress {
                 processed,
@@ -260,11 +260,9 @@ fn update_queue(
     .detach();
 }
 
-fn phase_label(phase: &DownloadPhase) -> &'static str {
+fn phase_label(phase: DownloadPhase) -> &'static str {
     match phase {
-        DownloadPhase::Preparing => "Preparing",
         DownloadPhase::Downloading(_) => "Downloading",
-        DownloadPhase::Installing(_) => "Installing",
         DownloadPhase::Verifying(_) => "Verifying",
         DownloadPhase::Finalizing => "Finalizing",
     }

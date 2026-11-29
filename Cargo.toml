@@ -24,6 +24,7 @@ game = { path = "crates/game" }
 net = { path = "crates/net" }
 pdk = { path = "crates/pdk" }
 pdk-macros = { path = "crates/pdk-macros" }
+platform = { path = "crates/platform" }
 plugin = { path = "crates/plugin" }
 runtime = { path = "crates/runtime" }
 sqlite = { path = "crates/sqlite" }
@@ -36,6 +37,7 @@ async-trait = "0.1"
 base64 = "0.23"
 blake3 = "1"
 bytes = "1"
+cap-std = "4"
 cc = "1"
 chrono = "0.4"
 crc32fast = "1"
@@ -84,6 +86,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = [
     "deserialize",
+] }
+sevenz-turbo = { version = "0.30", default-features = false, features = [
+    "bzip2",
+    "ppmd",
 ] }
 sha2 = "0.11"
 smallvec = "1"

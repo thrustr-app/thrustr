@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 pub mod cache;
 pub mod config;
 pub mod dirs;
+pub mod download;
 pub mod http;
 pub mod kv_store;
 mod scheduler;
@@ -57,6 +58,7 @@ pub mod wit {
             export_macro_name: "export_storefront",
             with: {
                 "thrustr:plugin/types@0.1.0": crate::wit::plugin::thrustr::plugin::types,
+                "thrustr:plugin/download@0.1.0": crate::wit::plugin::thrustr::plugin::download,
             },
         });
     }
@@ -67,10 +69,10 @@ pub use wit::auth::exports::thrustr::plugin::auth::{
     LoginCallback, LoginFlow, LoginForm, LoginRequest,
 };
 pub use wit::config::exports::thrustr::plugin::config::ComboboxOption;
+pub use wit::plugin::thrustr::plugin::download::{DownloadPhase, PhaseProgress, Reporter};
 pub use wit::plugin::thrustr::plugin::types::{
     Error, FieldValue, Game, GameVersion, GameVersionDetails, Platform,
 };
-pub use wit::storefront::thrustr::plugin::download::{DownloadPhase, PhaseProgress, Reporter};
 
 impl Error {
     /// Credentials are missing, expired or rejected. Deactivates the plugin

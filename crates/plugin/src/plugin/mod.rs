@@ -12,12 +12,9 @@ mod host;
 mod manifest;
 mod runtime;
 mod state;
-mod windows;
 
 pub use capabilities::{PluginAuth, PluginConfig, PluginScheduler, PluginStorefront};
-pub use host::Reporter;
-pub use host::add_fs_to_linker;
-pub use host::{AllowedHosts, PluginCache, http_client};
+pub use host::{AllowedHosts, Installer, PluginCache, Reporter, add_fs_to_linker, http_client};
 pub use manifest::{PluginId, PluginInfo, PluginManifest};
 pub use runtime::PluginRuntime;
 pub(crate) use runtime::{guest_call, guest_fn};

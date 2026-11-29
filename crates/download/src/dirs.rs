@@ -1,13 +1,16 @@
+use config::paths::DOWNLOAD_SCRATCH_DIR;
 use futures::FutureExt;
 use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-const SCRATCH_DIR: &str = ".thrustr";
+const REMOVE_ATTEMPTS: u32 = 3;
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct DirLocks(Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>);
@@ -44,14 +47,24 @@ impl DirLocks {
     }
 }
 
-pub fn remove_scratch(dir: &Path) -> io::Result<()> {
-    remove_dir(&dir.join(SCRATCH_DIR))
-}
-
 pub fn remove_dir(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+pub fn remove_scratch(download: &Path) -> io::Result<()> {
+    let scratch = download.join(DOWNLOAD_SCRATCH_DIR);
+    let mut attempts = 1;
+    loop {
+        match remove_dir(&scratch) {
+            Err(_) if attempts < REMOVE_ATTEMPTS => {
+                attempts += 1;
+                std::thread::sleep(REMOVE_RETRY_DELAY);
+            }
+            result => return result,
+        }
     }
 }
 
@@ -153,24 +166,20 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_download_keeps_only_the_game() {
-        check_removal(
-            &[
-                "game.exe",
-                "data/level.pak",
-                ".thrustr/state",
-                ".thrustr/staging/setup.zip",
-            ],
-            remove_scratch,
-            &["game/data/level.pak", "game/game.exe"],
-        );
-        check_removal(&["game.exe"], remove_scratch, &["game/game.exe"]);
-        check_removal(&[], remove_scratch, &[]);
-    }
-
-    #[test]
     fn a_cancelled_download_leaves_nothing() {
         check_removal(&["game.exe", ".thrustr/state"], remove_dir, &[]);
         check_removal(&[], remove_dir, &[]);
+    }
+
+    #[test]
+    fn a_finished_download_only_removes_scratch() {
+        let files = [
+            "game.exe",
+            ".thrustr/manifest",
+            ".tdownload/0123456789abcdef.state",
+        ];
+        let kept = ["game/.thrustr/manifest", "game/game.exe"];
+        check_removal(&files, remove_scratch, &kept);
+        check_removal(&["game.exe"], remove_scratch, &["game/game.exe"]);
     }
 }

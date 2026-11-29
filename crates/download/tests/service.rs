@@ -4,8 +4,7 @@ use component::{ComponentRegistry, RegisterError, RegistryContext};
 use domain::{
     component::{Component, Error, Metadata, Origin, Storefront},
     download::{
-        DownloadId, DownloadOutcome, DownloadPhase, DownloadPhaseKind, DownloadReporter,
-        NewDownload, PhaseProgress,
+        DownloadId, DownloadOutcome, DownloadPhase, DownloadReporter, NewDownload, PhaseProgress,
     },
     game::{Game, GameId, GameRepository, GameSource, GameVersion, GameVersionDetails, NewGame},
 };
@@ -393,10 +392,10 @@ impl Harness {
                     }
                     _ => String::new(),
                 };
-                let progress = match (d.phase.kind(), d.phase.progress()) {
-                    (DownloadPhaseKind::Preparing, _) => String::new(),
-                    (kind, None) => format!("({kind:?})"),
-                    (kind, Some(PhaseProgress { processed, total })) => {
+                let progress = match d.phase.map(|phase| (phase.kind(), phase.progress())) {
+                    None => String::new(),
+                    Some((kind, None)) => format!("({kind:?})"),
+                    Some((kind, Some(PhaseProgress { processed, total }))) => {
                         let total = total.map_or("?".to_string(), |total| total.to_string());
                         format!("({kind:?} {processed}/{total})")
                     }
@@ -469,8 +468,8 @@ async fn the_latest_progress_is_shown() {
         .check(">Hades[Downloading](Downloading 40/80)")
         .await;
 
-    call.report(DownloadPhase::Installing(progress(10, None)));
-    harness.check(">Hades[Downloading](Installing 10/?)").await;
+    call.report(DownloadPhase::Verifying(progress(10, None)));
+    harness.check(">Hades[Downloading](Verifying 10/?)").await;
 }
 
 #[tokio::test]
@@ -480,10 +479,10 @@ async fn the_last_progress_is_kept_once_stopped() {
     let call = harness.call("Hades").await;
     harness.check(">Hades[Downloading]").await;
 
-    call.report(DownloadPhase::Installing(progress(40, Some(80))));
+    call.report(DownloadPhase::Verifying(progress(40, Some(80))));
     harness.pause();
     call.stopped().await;
-    harness.check("paused: Hades(Installing 40/80)").await;
+    harness.check("paused: Hades(Verifying 40/80)").await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -637,7 +636,7 @@ async fn the_queue_survives_a_restart() {
     let mut harness = Harness::new().await;
     harness.enqueue(&["Hades", "Celeste"]);
     let call = harness.call("Hades").await;
-    call.report(DownloadPhase::Installing(progress(40, Some(80))));
+    call.report(DownloadPhase::Verifying(progress(40, Some(80))));
 
     harness.pause();
     call.stopped().await;
@@ -647,7 +646,7 @@ async fn the_queue_survives_a_restart() {
     harness.pause();
     harness.restart();
     harness
-        .check("paused: Hades(Installing 40/80) Celeste")
+        .check("paused: Hades(Verifying 40/80) Celeste")
         .await;
 
     harness.resume();
@@ -665,15 +664,22 @@ async fn a_game_can_only_be_queued_once() {
 }
 
 #[tokio::test]
-async fn a_finished_download_keeps_only_the_game() {
+async fn a_finished_download_keeps_the_plugins_state_but_not_its_scratch() {
     let mut harness = Harness::new().await;
     harness.enqueue(&["Hades"]);
     let call = harness.call("Hades").await;
-    call.write(&["game.exe", "data/level.pak", ".thrustr/state"]);
+    call.write(&[
+        "game.exe",
+        "data/level.pak",
+        ".thrustr/manifest",
+        ".tdownload/0123456789abcdef.state",
+        ".tdownload/fedcba9876543210.spool",
+    ]);
 
     call.finish(Ok(()));
     harness.check("").await;
-    assert_eq!(harness.files("Hades"), ["data/level.pak", "game.exe"]);
+    let files = harness.files("Hades");
+    assert_eq!(files, [".thrustr/manifest", "data/level.pak", "game.exe"]);
 }
 
 #[tokio::test]
@@ -681,11 +687,21 @@ async fn a_failed_download_keeps_its_files_for_a_retry() {
     let mut harness = Harness::new().await;
     harness.enqueue(&["Hades"]);
     let call = harness.call("Hades").await;
-    call.write(&["game.exe", ".thrustr/state"]);
+    call.write(&[
+        "game.exe",
+        ".thrustr/state",
+        ".tdownload/0123456789abcdef.state",
+    ]);
 
     call.finish(Err(auth_error()));
     harness.check("Hades!").await;
-    assert_eq!(harness.files("Hades"), [".thrustr/state", "game.exe"]);
+    let files = harness.files("Hades");
+    let kept = [
+        ".tdownload/0123456789abcdef.state",
+        ".thrustr/state",
+        "game.exe",
+    ];
+    assert_eq!(files, kept);
 }
 
 #[tokio::test]

@@ -8,6 +8,6 @@ pub fn download() -> &'static Path {
     Path::new("/download")
 }
 
-pub fn scratch() -> &'static Path {
+pub fn state() -> &'static Path {
     Path::new("/download/.thrustr")
 }

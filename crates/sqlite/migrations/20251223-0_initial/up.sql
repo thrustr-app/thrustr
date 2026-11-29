@@ -38,7 +38,7 @@ CREATE TABLE downloads (
   target_dir TEXT NOT NULL,
   install_size INTEGER,
   download_size INTEGER,
-  phase TEXT NOT NULL DEFAULT 'downloading',
+  phase TEXT,
   processed INTEGER NOT NULL DEFAULT 0,
   total INTEGER,
   error TEXT

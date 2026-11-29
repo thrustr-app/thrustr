@@ -7,16 +7,24 @@ license.workspace = true
 [dependencies]
 # Local
 component.workspace = true
+config.workspace = true
 domain.workspace = true
 event.workspace = true
 net.workspace = true
+platform.workspace = true
 runtime.workspace = true
 
 # External
 anyhow.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+crc32fast.workspace = true
 fs4.workspace = true
 futures.workspace = true
+libz-rs-sys.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sevenz-turbo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -25,10 +33,13 @@ tracing.workspace = true
 [dev-dependencies]
 artwork.workspace = true
 async-trait.workspace = true
+platform = { workspace = true, features = ["testing"] }
 semver.workspace = true
+sevenz-turbo = { workspace = true, features = ["compress"] }
 sqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+zip.workspace = true
 
 [lints]
 workspace = true

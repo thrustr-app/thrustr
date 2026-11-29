@@ -1,4 +1,8 @@
-use pdk::Error;
+use crate::Result;
+use pdk::{
+    Error,
+    http::{Method, Request},
+};
 use serde::{
     Deserialize, Deserializer,
     de::{
@@ -7,217 +11,161 @@ use serde::{
     },
 };
 use std::{fmt, marker::PhantomData};
-use wasi_fetch::{Client, RequestBuilder};
 
 const BASE_URL: &str = "https://api.itch.io";
 const MAX_PER_PAGE: u32 = 500;
 
-pub async fn profile(api_key: &str) -> Result<(), Error> {
-    let request = get("/profile").header("Authorization", api_key);
-    send::<IgnoredAny>(request).await.map(drop)
+pub struct Client {
+    api_key: String,
+    download_key_id: Option<String>,
 }
 
-pub async fn owned_keys(api_key: &str) -> Result<Vec<OwnedKey>, Error> {
-    let mut keys = Vec::new();
-
-    for page in 1.. {
-        let request = get(&format!(
-            "/profile/owned-keys?page={page}&per_page={MAX_PER_PAGE}"
-        ))
-        .header("Authorization", api_key);
-        let response: OwnedKeysPage = send(request).await?;
-
-        let count = response.owned_keys.len();
-        keys.extend(response.owned_keys);
-
-        if count == 0 || count < response.per_page {
-            break;
+impl Client {
+    pub fn new(api_key: String) -> Self {
+        Self {
+            api_key,
+            download_key_id: None,
         }
     }
 
-    Ok(keys)
-}
+    pub fn with_download_key(self, download_key_id: Option<String>) -> Self {
+        Self {
+            download_key_id,
+            ..self
+        }
+    }
 
-pub async fn collections(api_key: &str) -> Result<Vec<Collection>, Error> {
-    let request = get("/profile/collections").header("Authorization", api_key);
-    send::<CollectionsResponse>(request)
-        .await
-        .map(|response| response.collections)
-}
+    pub async fn profile(&self) -> Result<()> {
+        send::<IgnoredAny>(self.get("/profile")).await.map(drop)
+    }
 
-pub async fn collection_games(api_key: &str, collection_id: u64) -> Result<Vec<Game>, Error> {
-    let mut games = Vec::new();
+    pub async fn owned_keys(&self) -> Result<Vec<OwnedKey>> {
+        let mut keys = Vec::new();
 
-    // Less than the requested `per_page` can be returned if games are hidden, only an empty page marks the end.
-    for page in 1.. {
-        let request = get(&format!(
-            "/collections/{collection_id}/collection-games?page={page}&per_page={MAX_PER_PAGE}"
-        ))
-        .header("Authorization", api_key);
-        let response: CollectionGamesPage = send(request).await?;
+        for page in 1.. {
+            let request = self
+                .get("/profile/owned-keys")
+                .query([("page", page), ("per_page", MAX_PER_PAGE)]);
+            let response: OwnedKeysPage = send(request).await?;
 
-        if response.collection_games.is_empty() {
-            break;
+            let count = response.owned_keys.len();
+            keys.extend(response.owned_keys);
+
+            if count == 0 || count < response.per_page {
+                break;
+            }
         }
 
-        games.extend(
-            response
-                .collection_games
-                .into_iter()
-                .filter_map(|entry| entry.game),
-        );
+        Ok(keys)
     }
 
-    Ok(games)
+    pub async fn collections(&self) -> Result<Vec<Collection>> {
+        let response: CollectionsResponse = send(self.get("/profile/collections")).await?;
+        Ok(response.collections)
+    }
+
+    pub async fn collection_games(&self, collection_id: &str) -> Result<Vec<Game>> {
+        let path = format!("/collections/{collection_id}/collection-games");
+        let mut games = Vec::new();
+
+        for page in 1.. {
+            let request = self
+                .get(&path)
+                .query([("page", page), ("per_page", MAX_PER_PAGE)]);
+            let response: CollectionGamesPage = send(request).await?;
+
+            if response.collection_games.is_empty() {
+                break;
+            }
+
+            games.extend(
+                response
+                    .collection_games
+                    .into_iter()
+                    .filter_map(|entry| entry.game),
+            );
+        }
+
+        Ok(games)
+    }
+
+    pub async fn uploads(&self, game_id: &str) -> Result<Vec<Upload>> {
+        let response: UploadsResponse =
+            send(self.get(&format!("/games/{game_id}/uploads"))).await?;
+        Ok(response.uploads)
+    }
+
+    pub async fn upload(&self, upload_id: &str) -> Result<Upload> {
+        let response: UploadResponse = send(self.get(&format!("/uploads/{upload_id}"))).await?;
+        Ok(response.upload)
+    }
+
+    pub async fn builds(&self, upload_id: &str) -> Result<Vec<Build>> {
+        let response: BuildsResponse =
+            send(self.get(&format!("/uploads/{upload_id}/builds"))).await?;
+        Ok(response.builds)
+    }
+
+    pub async fn build(&self, build_id: &str) -> Result<Build> {
+        let response: BuildResponse = send(self.get(&format!("/builds/{build_id}"))).await?;
+        Ok(response.build)
+    }
+
+    pub async fn download_url(&self, upload_id: &str, build_id: Option<&str>) -> Result<String> {
+        let path = match build_id {
+            Some(build_id) => format!("/builds/{build_id}/download/archive/default"),
+            None => format!("/uploads/{upload_id}/download"),
+        };
+        let response = self.get(&path).send().await?;
+        if let Some(location) = response.header("location") {
+            return Ok(location);
+        }
+
+        let status = response.status();
+        let body = response.bytes().await?;
+        Err(api_error(status, &body)
+            .unwrap_or_else(|| Error::other(format!("`{path}` didn't redirect ({status})"))))
+    }
+
+    fn get(&self, path: &str) -> Request {
+        let download_key = self
+            .download_key_id
+            .as_deref()
+            .map(|id| ("download_key_id", id));
+        request(Method::Get, path)
+            .header("Authorization", self.api_key.as_str())
+            .query(download_key)
+    }
 }
 
-pub async fn uploads(
-    api_key: &str,
-    game_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<Vec<Upload>, Error> {
-    let path = with_download_key(format!("/games/{game_id}/uploads"), download_key_id);
-    let request = get(&path).header("Authorization", api_key);
-    send::<UploadsResponse>(request)
-        .await
-        .map(|response| response.uploads)
+pub fn post(path: &str) -> Request {
+    request(Method::Post, path)
 }
 
-pub async fn upload(
-    api_key: &str,
-    upload_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<Upload, Error> {
-    let path = with_download_key(format!("/uploads/{upload_id}"), download_key_id);
-    let request = get(&path).header("Authorization", api_key);
-    send::<UploadResponse>(request)
-        .await
-        .map(|response| response.upload)
+fn request(method: Method, path: &str) -> Request {
+    Request::new(method, format!("{BASE_URL}{path}")).header("Accept", "application/vnd.itch.v2")
 }
 
-pub async fn builds(
-    api_key: &str,
-    upload_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<Vec<Build>, Error> {
-    let path = with_download_key(format!("/uploads/{upload_id}/builds"), download_key_id);
-    let request = get(&path).header("Authorization", api_key);
-    send::<BuildsResponse>(request)
-        .await
-        .map(|response| response.builds)
-}
-
-pub async fn build(
-    api_key: &str,
-    build_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<Build, Error> {
-    let path = with_download_key(format!("/builds/{build_id}"), download_key_id);
-    let request = get(&path).header("Authorization", api_key);
-    send::<BuildResponse>(request)
-        .await
-        .map(|response| response.build)
-}
-
-pub async fn upload_download_url(
-    api_key: &str,
-    upload_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<String, Error> {
-    let path = with_download_key(format!("/uploads/{upload_id}/download"), download_key_id);
-    download_url(api_key, &path).await
-}
-
-pub async fn build_archive_url(
-    api_key: &str,
-    build_id: &str,
-    download_key_id: Option<&str>,
-) -> Result<String, Error> {
-    let path = with_download_key(
-        format!("/builds/{build_id}/download/archive/default"),
-        download_key_id,
-    );
-    download_url(api_key, &path).await
-}
-
-async fn download_url(api_key: &str, path: &str) -> Result<String, Error> {
-    let response = get(path)
-        .header("Authorization", api_key)
-        .redirect_limit(0)
-        .send()
-        .await
-        .map_err(request_error)?;
-
-    response
-        .headers()
-        .get("location")
-        .and_then(|location| location.to_str().ok())
-        .map(String::from)
-        .ok_or_else(|| Error::other(format!("`{path}` didn't redirect ({})", response.status())))
-}
-
-pub async fn fetch_range(url: &str, range: &str) -> Result<(Vec<u8>, u64), Error> {
-    let response = Client::new()
-        .get(url)
-        .header("Range", format!("bytes={range}"))
-        .send()
-        .await
-        .map_err(request_error)?;
-
+pub async fn send<T: DeserializeOwned>(request: Request) -> Result<T> {
+    let response = request.send().await?;
     let status = response.status();
-    if status.as_u16() != 206 {
-        return Err(Error::other(format!("range request failed ({status})")));
-    }
+    let body = response.bytes().await?;
 
-    let size = response
-        .headers()
-        .get("content-range")
-        .and_then(|range| range.to_str().ok())
-        .and_then(|range| range.rsplit_once('/'))
-        .and_then(|(_, size)| size.parse().ok())
-        .ok_or_else(|| Error::other("missing content range"))?;
-
-    Ok((response.into_body().bytes().await.to_vec(), size))
-}
-
-fn with_download_key(mut path: String, download_key_id: Option<&str>) -> String {
-    if let Some(download_key_id) = download_key_id {
-        path.push_str(&format!("?download_key_id={download_key_id}"));
-    }
-    path
-}
-
-pub fn get(path: &str) -> RequestBuilder {
-    request(Client::new().get(&format!("{BASE_URL}{path}")))
-}
-
-pub fn post(path: &str) -> RequestBuilder {
-    request(Client::new().post(&format!("{BASE_URL}{path}")))
-}
-
-fn request(builder: RequestBuilder) -> RequestBuilder {
-    builder.header("Accept", "application/vnd.itch.v2")
-}
-
-pub async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, Error> {
-    let response = request.send().await.map_err(request_error)?;
-    let status = response.status();
-    let body = response.into_body().bytes().await;
-
-    if let Ok(ApiErrors { errors }) = serde_json::from_slice(&body) {
-        let message = errors.join(", ");
-        return Err(match status.as_u16() {
-            401 | 403 => Error::auth(message),
-            _ => Error::other(message),
-        });
+    if let Some(error) = api_error(status, &body) {
+        return Err(error);
     }
 
     serde_json::from_slice(&body)
         .map_err(|e| Error::other(format!("unexpected response ({status}): {e}")))
 }
 
-fn request_error(error: wasi_fetch::Error) -> Error {
-    Error::other(format!("request failed: {error}"))
+fn api_error(status: u16, body: &[u8]) -> Option<Error> {
+    let ApiErrors { errors } = serde_json::from_slice(body).ok()?;
+    let message = errors.join(", ");
+    Some(match status {
+        401 | 403 => Error::auth(message),
+        _ => Error::other(message),
+    })
 }
 
 #[derive(Deserialize)]
@@ -230,6 +178,12 @@ struct OwnedKeysPage {
     per_page: usize,
     #[serde(deserialize_with = "list_or_empty_object")]
     owned_keys: Vec<OwnedKey>,
+}
+
+#[derive(Deserialize)]
+pub struct OwnedKey {
+    pub id: u64,
+    pub game: Option<Game>,
 }
 
 #[derive(Deserialize)]
@@ -256,12 +210,6 @@ struct CollectionGame {
 }
 
 #[derive(Deserialize)]
-pub struct OwnedKey {
-    pub id: u64,
-    pub game: Option<Game>,
-}
-
-#[derive(Deserialize)]
 pub struct Game {
     pub id: u64,
     pub title: String,
@@ -270,126 +218,6 @@ pub struct Game {
     pub short_text: Option<String>,
     pub cover_url: Option<String>,
     pub still_cover_url: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct UploadsResponse {
-    #[serde(deserialize_with = "list_or_empty_object")]
-    uploads: Vec<Upload>,
-}
-
-#[derive(Deserialize)]
-struct UploadResponse {
-    upload: Upload,
-}
-
-#[derive(Deserialize)]
-pub struct Upload {
-    pub id: u64,
-    #[serde(default)]
-    pub filename: String,
-    pub display_name: Option<String>,
-    pub storage: Storage,
-    #[serde(default, deserialize_with = "list_or_empty_object")]
-    pub traits: Vec<UploadTrait>,
-    pub size: Option<u64>,
-    pub build_id: Option<u64>,
-    pub launch_targets_extracted_size: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct BuildsResponse {
-    #[serde(deserialize_with = "list_or_empty_object")]
-    builds: Vec<Build>,
-}
-
-#[derive(Deserialize)]
-struct BuildResponse {
-    build: Build,
-}
-
-#[derive(Deserialize)]
-pub struct Build {
-    pub id: u64,
-    pub version: u64,
-    pub user_version: Option<String>,
-    pub state: BuildState,
-    #[serde(default, deserialize_with = "list_or_empty_object")]
-    pub files: Vec<BuildFile>,
-    pub created_at: Option<String>,
-}
-
-impl Build {
-    pub fn archive(&self) -> Option<&BuildFile> {
-        self.files.iter().find(|file| {
-            file.kind == BuildFileType::Archive
-                && file.sub_type == BuildFileSubType::Default
-                && file.state == BuildFileState::Uploaded
-        })
-    }
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildState {
-    Completed,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-pub struct BuildFile {
-    pub size: u64,
-    #[serde(rename = "type")]
-    pub kind: BuildFileType,
-    pub sub_type: BuildFileSubType,
-    pub state: BuildFileState,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildFileType {
-    Archive,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildFileSubType {
-    Default,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildFileState {
-    Uploaded,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Storage {
-    Hosted,
-    Build,
-    External,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum UploadTrait {
-    PWindows,
-    PLinux,
-    POsx,
-    PAndroid,
-    Preorder,
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Deserialize, Default, PartialEq, Eq, Hash, Clone, Copy)]
@@ -413,6 +241,103 @@ impl Classification {
         let deserializer: StrDeserializer<'_, de::value::Error> = value.into_deserializer();
         Self::deserialize(deserializer).unwrap_or(Self::Other)
     }
+}
+
+#[derive(Deserialize)]
+struct UploadsResponse {
+    #[serde(deserialize_with = "list_or_empty_object")]
+    uploads: Vec<Upload>,
+}
+
+#[derive(Deserialize)]
+struct UploadResponse {
+    upload: Upload,
+}
+
+#[derive(Deserialize)]
+pub struct Upload {
+    pub id: u64,
+    #[serde(default)]
+    pub filename: String,
+    pub display_name: Option<String>,
+    pub storage: Storage,
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    pub traits: Vec<UploadTrait>,
+    pub size: Option<u64>,
+    pub md5_hash: Option<String>,
+    pub build_id: Option<u64>,
+    pub launch_targets_extracted_size: Option<u64>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    Build,
+    External,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadTrait {
+    PWindows,
+    PLinux,
+    POsx,
+    PAndroid,
+    Preorder,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct BuildsResponse {
+    #[serde(deserialize_with = "list_or_empty_object")]
+    builds: Vec<Build>,
+}
+
+#[derive(Deserialize)]
+struct BuildResponse {
+    build: Build,
+}
+
+#[derive(Deserialize)]
+pub struct Build {
+    pub id: u64,
+    pub version: u64,
+    pub user_version: Option<String>,
+    pub state: BuildState,
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    files: Vec<BuildFile>,
+    pub created_at: Option<String>,
+}
+
+impl Build {
+    pub fn archive_size(&self) -> Option<u64> {
+        self.files
+            .iter()
+            .find(|file| {
+                file.kind == "archive" && file.sub_type == "default" && file.state == "uploaded"
+            })
+            .map(|file| file.size)
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildState {
+    Completed,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct BuildFile {
+    size: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    sub_type: String,
+    state: String,
 }
 
 fn list_or_empty_object<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>

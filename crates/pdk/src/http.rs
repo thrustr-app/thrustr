@@ -126,7 +126,11 @@ impl Request {
         };
         let response = alongside(write, client::send(request)).await;
 
-        Ok(Response::new(response.map_err(Error::Http)?))
+        let response = response.map_err(|code| match code {
+            ErrorCode::HttpRequestDenied => Error::Denied(authority),
+            code => Error::Http(code),
+        })?;
+        Ok(Response::new(response))
     }
 
     fn has_header(&self, name: &str) -> bool {
@@ -149,6 +153,7 @@ impl Request {
         if authority.is_empty() {
             return None;
         }
+
         let mut path = if path.starts_with('/') {
             path.to_string()
         } else {
@@ -176,6 +181,7 @@ impl Response {
     fn new(response: types::Response) -> Self {
         let status = response.get_status_code();
         let headers = response.get_headers();
+
         let (done, result) = wit_future::new(|| Ok(()));
         let (stream, trailers) = types::Response::consume_body(response, result);
         Self {
@@ -235,6 +241,14 @@ impl Body {
         }
     }
 
+    pub(crate) fn into_stream(self) -> (StreamReader<u8>, BodyEnd) {
+        let end = BodyEnd {
+            trailers: self.trailers,
+            _done: self._done,
+        };
+        (self.stream, end)
+    }
+
     async fn read_into(&mut self, buffer: &mut Vec<u8>) -> Result<bool, Error> {
         loop {
             let (result, read) = self.stream.read(mem::take(buffer)).await;
@@ -254,6 +268,20 @@ impl Body {
     }
 }
 
+pub(crate) struct BodyEnd {
+    trailers: Option<FutureReader<Result<Option<Fields>, ErrorCode>>>,
+    _done: FutureWriter<Result<(), ErrorCode>>,
+}
+
+impl BodyEnd {
+    pub(crate) async fn result(mut self) -> Result<(), Error> {
+        if let Some(trailers) = self.trailers.take() {
+            trailers.await.map_err(Error::Http)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid HTTP request: {0}")]
@@ -261,6 +289,9 @@ pub enum Error {
 
     #[error("HTTP request failed: {0:?}")]
     Http(ErrorCode),
+
+    #[error("HTTP request denied: `{0}` isn't in the plugin's allowed hosts")]
+    Denied(String),
 
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
@@ -275,6 +306,7 @@ impl From<Error> for crate::Error {
 async fn alongside<T>(side: impl Future, main: impl Future<Output = T>) -> T {
     let (mut side, mut main) = (pin!(side), pin!(main));
     let mut side_done = false;
+
     poll_fn(|cx| {
         if !side_done {
             side_done = side.as_mut().poll(cx).is_ready();

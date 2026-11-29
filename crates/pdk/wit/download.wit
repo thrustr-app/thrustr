@@ -1,0 +1,54 @@
+package thrustr:plugin@0.1.0;
+
+interface download {
+    use types.{error};
+
+    /// Progress within a phase, in bytes.
+    record phase-progress {
+        processed: u64,
+        total: option<u64>,
+    }
+
+    variant download-phase {
+        downloading(phase-progress),
+        verifying(phase-progress),
+        finalizing,
+    }
+
+    resource reporter {
+        report: func(phase: download-phase);
+    }
+
+    record source {
+        volumes: list<u64>,
+        identity: string,
+    }
+
+    variant operation {
+        extract,
+        store(string),
+        auto(string),
+    }
+
+    record archive-info {
+        extracted-size: option<u64>,
+    }
+
+    record range {
+        volume: u32,
+        start: u64,
+        end: u64,
+    }
+
+    resource installer {
+        install: static func(source: source, operation: operation, dir: string) -> result<installer, error>;
+
+        inspect: static func(source: source, operation: operation) -> result<installer, error>;
+
+        next: async func() -> result<option<range>, error>;
+
+        feed: async func(data: stream<u8>) -> result<_, error>;
+
+        info: func() -> option<archive-info>;
+    }
+}
