@@ -709,6 +709,17 @@ fn unsupported(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into())
 }
 
+fn encrypted() -> io::Error {
+    unsupported("the archive is password-protected")
+}
+
+fn is_retryable(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+    )
+}
+
 fn entry_error(name: &str) -> impl Fn(io::Error) -> io::Error + '_ {
     move |error| {
         let message = format!("`{}` can't be extracted: {error}", name.escape_debug());

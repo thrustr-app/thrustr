@@ -1,12 +1,14 @@
 use super::{
-    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, entry_error,
+    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, encrypted, entry_error,
     input::Input,
+    is_retryable,
     layout::{EntryKind, Layout},
     output::{Checkpoints, Links, MAX_LINK_TARGET_LEN, Output, warn_skipped_link},
+    unsupported,
 };
 use serde::{Deserialize, Serialize};
 use sevenz_turbo::{
-    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, Block, EncoderMethod, EntryRead,
+    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, Block, EncoderMethod, EntryRead, Error,
     Lzma2Handle, Password,
 };
 use std::{
@@ -45,6 +47,14 @@ fn extract(
     checkpoints: &mut Checkpoints,
 ) -> io::Result<Extracted> {
     let archive = read_archive(input)?;
+    if archive
+        .blocks
+        .iter()
+        .flat_map(|block| &block.coders)
+        .any(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+    {
+        return Err(encrypted());
+    }
     let info = info(&archive);
     let layout = Layout::new(
         archive
@@ -91,10 +101,7 @@ fn extract(
                         })
                 })
                 .map_err(io_error);
-            // Corrupt data will keep failing, so only other errors keep the spool for a retry.
-            let interrupted =
-                matches!(&decoded, Err(error) if error.kind() != io::ErrorKind::InvalidData);
-            if !interrupted {
+            if !decoded.as_ref().is_err_and(is_retryable) {
                 input.end_unit()?;
             }
             decoded?;
@@ -207,7 +214,7 @@ fn write_entry(
     links: &mut Links,
     entry: &ArchiveEntry,
     data: &mut dyn EntryRead,
-) -> Result<(), sevenz_turbo::Error> {
+) -> Result<(), Error> {
     let Some((kind, path)) = entry_kind(entry).zip(layout.resolve(&entry.name)) else {
         return Ok(());
     };
@@ -235,10 +242,25 @@ fn write_entry(
     Ok(())
 }
 
-fn io_error(error: sevenz_turbo::Error) -> io::Error {
-    match error.io_error() {
-        Some(cause) => io::Error::new(cause.kind(), cause.to_string()),
-        None => corrupt(error.to_string()),
+fn io_error(error: Error) -> io::Error {
+    if let Some(cause) = error.io_error() {
+        return io::Error::new(cause.kind(), cause.to_string());
+    }
+    let cause = match &error {
+        Error::BlockDecode { cause, .. } => cause,
+        error => error,
+    };
+    match cause {
+        // Fails as an unknown method because `sevenz_turbo` is built without AES.
+        Error::UnsupportedCompressionMethod(method)
+            if method == EncoderMethod::AES256_SHA256.name() =>
+        {
+            encrypted()
+        }
+        Error::UnsupportedCompressionMethod(method) => {
+            unsupported(format!("unsupported compression method: {method}"))
+        }
+        _ => corrupt(error.to_string()),
     }
 }
 

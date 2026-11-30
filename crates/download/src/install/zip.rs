@@ -1,6 +1,7 @@
 use super::{
-    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, entry_error,
+    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, encrypted, entry_error,
     input::Input,
+    is_retryable,
     layout::{EntryKind, Layout},
     output::{Checkpoints, Links, MAX_LINK_TARGET_LEN, OutFile, Output, warn_skipped_link},
     unsupported,
@@ -45,6 +46,9 @@ fn extract(
     checkpoints: &mut Checkpoints,
 ) -> io::Result<Extracted> {
     let archive = read_archive(input)?;
+    if archive.entries.iter().any(Entry::is_encrypted) {
+        return Err(encrypted());
+    }
     if let Some(entry) = archive.entries.iter().find(|entry| !entry.is_supported()) {
         let name = entry.name.escape_debug();
         return Err(unsupported(format!("`{name}` can't be extracted")));
@@ -153,10 +157,7 @@ fn extract_file(
     let extracted = EntryWriter::create(input, output, path, entry)
         .map_err(entry_error(&entry.name))
         .and_then(|writer| writer.extract(input, entry, buffers, &mut checkpoint));
-    // Corrupt data will keep failing, so only other errors keep the spool for a retry.
-    let interrupted =
-        matches!(&extracted, Err(error) if error.kind() != io::ErrorKind::InvalidData);
-    if spooled && !interrupted {
+    if spooled && !extracted.as_ref().is_err_and(is_retryable) {
         input.end_unit()?;
     }
     extracted
@@ -470,13 +471,16 @@ struct Entry {
 }
 
 impl Entry {
+    fn is_encrypted(&self) -> bool {
+        self.flags & FLAG_ENCRYPTED != 0
+    }
+
     fn is_supported(&self) -> bool {
-        let method = match self.method {
+        match self.method {
             STORED => self.compressed_size == self.size,
             DEFLATED | LZMA => true,
             _ => false,
-        };
-        method && self.flags & FLAG_ENCRYPTED == 0
+        }
     }
 
     fn resumes_midway(&self) -> bool {
@@ -923,8 +927,8 @@ mod tests {
         Installer, Operation,
         testing::{
             Install, Remote, Tree, check_extracts, check_extracts_with_links, check_fails,
-            check_resumes, check_resumes_with_links, extracted_size, inspect, lose_a_page,
-            made_links, mixed_data, tree,
+            check_only_state_is_kept, check_resumes, check_resumes_with_links, extracted_size,
+            inspect, lose_a_page, made_links, mixed_data, tree,
         },
     };
     use ::zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -1087,11 +1091,16 @@ mod tests {
 
     #[test]
     fn refuses_lzma_entries_needing_a_huge_window() {
-        let mut file = lzma_zip(&[("a.bin", b"hello")], true);
+        let data = mixed_data(50_000);
+        let mut file = lzma_zip(&[("a.bin", &data[..])], true);
         declare_dict_size(&mut file, u32::MAX);
         patch_directory(&mut file, 24, &(u32::MAX - 1).to_le_bytes());
+        let install = Install::new();
 
-        check_fails(&file, io::ErrorKind::Unsupported);
+        let (result, _) = install.extract(&file, "v1", u64::MAX);
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        check_only_state_is_kept(&install);
     }
 
     #[test]
