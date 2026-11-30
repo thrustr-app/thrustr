@@ -78,6 +78,7 @@ impl Output {
     }
 
     pub fn create(&mut self, path: &Path, executable: bool) -> io::Result<OutFile> {
+        // An earlier entry with this name may still be writing, so wait for it.
         if !self.opened.insert(file_key(path)) {
             self.writer.drain()?;
         }
@@ -99,6 +100,7 @@ impl Output {
         if file.metadata().ok()?.len() < written {
             return None;
         }
+        // Drop what was written after the checkpoint.
         file.set_len(written).ok()?;
 
         let mut hasher = Hasher::new();
@@ -333,11 +335,13 @@ impl Links {
     }
 }
 
+// Lowercased so names that differ only in case count as one file.
 fn file_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
 fn is_allowed_link_target(target: &str) -> bool {
+    // Also refuse targets through the state and scratch dirs.
     is_contained_symlink_target(target) && !target.split(['/', '\\']).any(is_reserved)
 }
 
@@ -372,6 +376,8 @@ pub struct Checkpoints {
     dir: Arc<Dir>,
     path: PathBuf,
     identity: String,
+    /// How many archives deep the install is. A saved state only applies at
+    /// its own level.
     level: usize,
     format: &'static str,
     interval: Duration,
@@ -471,6 +477,8 @@ impl Checkpoints {
         let dir = self.dir.clone();
         let path = self.path.clone();
         let temporary = path.with_added_extension("tmp");
+        // Saved after the writes it describes and renamed into place so a
+        // crash can't leave a partial state.
         self.writer.after_writes(move || {
             dir.write(&temporary, saved)?;
             dir.rename(temporary, &dir, path)
@@ -580,6 +588,8 @@ impl Writer {
     ) -> io::Result<()> {
         self.check()?;
         let shards = self.shards();
+        // Each shard gets the barrier. The last one to reach it runs the
+        // action once.
         let action: Arc<Action> = Arc::new(Box::new(action));
         if let Some((last, rest)) = shards.split_last() {
             for shard in rest {
@@ -621,6 +631,7 @@ impl Writer {
 
     fn send(&self, id: FileId, op: Op) -> io::Result<()> {
         let shards = self.shards();
+        // A file always goes to the same shard, so its operations stay in order.
         let sent = shards
             .get(id.0 % shards.len().max(1))
             .is_some_and(|shard| shard.ops.send(op).is_ok());

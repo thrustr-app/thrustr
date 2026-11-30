@@ -254,7 +254,6 @@ impl Install {
         Self { root, path, parent }
     }
 
-    /// An install that extracted all of `file`.
     pub fn extracted(file: &[u8]) -> Self {
         let install = Self::new();
         install.extract(file, "v1", u64::MAX).0.unwrap();

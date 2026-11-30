@@ -14,7 +14,9 @@ pub enum EntryKind {
 
 #[derive(Debug)]
 pub struct Layout {
+    /// The top dir that holds every entry. It's left out of the extracted paths.
     wrapper: Option<String>,
+    /// The only file, if it ends up at the top.
     lone_file: Option<PathBuf>,
 }
 
@@ -46,6 +48,7 @@ impl Layout {
         &self,
         entries: impl Iterator<Item = (&'a str, EntryKind)>,
     ) -> Option<PathBuf> {
+        // Skipped entries don't count.
         let mut placed = entries.filter_map(|(name, kind)| Some((self.resolve(name)?, kind)));
         match (placed.next(), placed.next()) {
             (Some((path, EntryKind::File)), None) if path.components().count() == 1 => Some(path),
@@ -54,6 +57,8 @@ impl Layout {
     }
 }
 
+/// The one dir that holds every entry, if there is one. Entries that get
+/// skipped don't count.
 fn wrapper<'a>(entries: impl Iterator<Item = (&'a str, EntryKind)>) -> Option<&'a str> {
     let mut wrapper = None;
     let mut holds_any = false;
@@ -74,6 +79,7 @@ fn wrapper<'a>(entries: impl Iterator<Item = (&'a str, EntryKind)>) -> Option<&'
             holds_any = true;
         }
     }
+    // App bundles are dirs that have to stay whole.
     wrapper.filter(|wrapper| holds_any && !is_app_bundle(wrapper))
 }
 
@@ -88,6 +94,7 @@ pub fn resolve(name: &str) -> Option<PathBuf> {
 }
 
 fn parts(name: &str) -> impl Iterator<Item = &str> + Clone {
+    // Archives made on Windows use backslashes.
     name.split(['/', '\\'])
         .filter(|part| !matches!(*part, "" | "."))
 }
@@ -97,12 +104,16 @@ fn resolve_parts<'a>(parts: impl Iterator<Item = &'a str>) -> Option<PathBuf> {
     let mut depth = 0;
     for part in parts {
         let part = match part {
+            // `Icon\r` is Finder's custom icon file.
             ".." | "Icon\r" => return None,
+            // Metadata a Mac adds to zips.
             "__MACOSX" if depth == 0 => return None,
             _ if part.contains('\0') => return None,
+            // Invalid names on Windows are rewritten.
             _ if cfg!(windows) => to_windows_plain_name(part),
             _ => Cow::Borrowed(part),
         };
+        // Only the top level can clash with the install's own dirs.
         if depth == 0 && is_reserved(&part) {
             return None;
         }

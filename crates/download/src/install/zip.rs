@@ -1,5 +1,5 @@
 use super::{
-    ArchiveInfo, Extracted, Format, corrupt, entry_error,
+    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, entry_error,
     input::Input,
     layout::{EntryKind, Layout},
     output::{Checkpoints, Links, MAX_LINK_TARGET_LEN, OutFile, Output, warn_skipped_link},
@@ -9,6 +9,7 @@ use libz_rs_sys::{
     Z_BLOCK, Z_BUF_ERROR, Z_NO_FLUSH, Z_OK, Z_STREAM_END, inflate, inflateEnd, inflateInit2_,
     inflatePrime, inflateSetDictionary, z_stream, zlibVersion,
 };
+use lzma_turbo::{FinishMode, LZMA_PROPS_SIZE, LzmaDecoder as RawLzma, LzmaProps, Status};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::c_int,
@@ -48,6 +49,7 @@ fn extract(
         let name = entry.name.escape_debug();
         return Err(unsupported(format!("`{name}` can't be extracted")));
     }
+
     let layout = Layout::new(
         archive
             .entries
@@ -61,8 +63,7 @@ fn extract(
         mut partial,
         mut links,
     }: State = checkpoints.load().unwrap_or_default();
-    let mut input_buffer = vec![0; BUFFER_LEN];
-    let mut output_buffer = vec![0; BUFFER_LEN];
+    let mut buffers = Buffers::new();
     let mut previous_end = 0;
 
     for (index, entry) in archive.entries.iter().enumerate().skip(done) {
@@ -72,6 +73,7 @@ fn extract(
         let Some(path) = layout.resolve(&entry.name) else {
             continue;
         };
+
         match entry.kind {
             EntryKind::Dir => output.create_dir(&path).map_err(entry_error(&entry.name))?,
             EntryKind::Symlink if entry.size > MAX_LINK_TARGET_LEN => {
@@ -79,18 +81,11 @@ fn extract(
             }
             EntryKind::Symlink => {
                 input.progress_to(entry.header_offset);
-                let data_start = read_data_start(input, entry)?;
-                let target = read_link_target(
-                    input,
-                    entry,
-                    data_start,
-                    &mut input_buffer,
-                    &mut output_buffer,
-                )?;
+                let target = read_link_target(input, entry, &mut buffers)?;
                 links
                     .add(&entry.name, path, &target)
                     .map_err(entry_error(&entry.name))?;
-                previous_end = data_start + entry.compressed_size;
+                previous_end = input.position();
             }
             EntryKind::File if entry.size == 0 && entry.compressed_size == 0 => {
                 input.progress_to(entry.header_offset);
@@ -100,35 +95,24 @@ fn extract(
             }
             EntryKind::File => {
                 input.progress_to(entry.header_offset);
-                let reopened = partial
-                    .take()
-                    .and_then(|partial| EntryWriter::reopen(output, &path, entry, partial));
-                let mut writer = match reopened {
-                    Some(writer) => writer,
-                    None => {
-                        let data_start = read_data_start(input, entry)?;
-                        EntryWriter::create(output, &path, entry, data_start)
-                            .map_err(entry_error(&entry.name))?
-                    }
+                let checkpoint = Checkpoint {
+                    checkpoints,
+                    done: index,
+                    links: &links,
                 };
-                input.seek(SeekFrom::Start(writer.data_start + writer.consumed))?;
-                while writer.consumed < entry.compressed_size {
-                    let len = (entry.compressed_size - writer.consumed).min(BUFFER_LEN as u64);
-                    let read = input.read(&mut input_buffer[..len as usize])?;
-                    if read == 0 {
-                        return Err(corrupt("the zip ends inside an entry"));
-                    }
-                    let checkpoint = Checkpoint {
-                        checkpoints,
-                        done: index,
-                        links: &links,
-                    };
-                    writer.write(&input_buffer[..read], &mut output_buffer, checkpoint)?;
-                }
-                previous_end = writer.data_start + entry.compressed_size;
-                writer.finish(entry)?;
+                extract_file(
+                    input,
+                    output,
+                    entry,
+                    &path,
+                    partial.take(),
+                    &mut buffers,
+                    checkpoint,
+                )?;
+                previous_end = input.position();
             }
         }
+
         if checkpoints.is_due() {
             checkpoints.save(&State {
                 done: index + 1,
@@ -145,43 +129,74 @@ fn extract(
     })
 }
 
+fn extract_file(
+    input: &mut Input,
+    output: &mut Output,
+    entry: &Entry,
+    path: &Path,
+    partial: Option<PartialEntry>,
+    buffers: &mut Buffers,
+    mut checkpoint: Checkpoint,
+) -> io::Result<()> {
+    let reopened = partial.and_then(|partial| EntryWriter::reopen(output, path, entry, partial));
+    if let Some(writer) = reopened {
+        return writer.extract(input, entry, buffers, &mut checkpoint);
+    }
+
+    // Entries that can't resume midway are spooled to avoid downloading
+    // the same bytes on a retry.
+    let spooled =
+        !entry.resumes_midway() && input.begin_unit(entry.header_offset, entry.compressed_size)?;
+    if spooled {
+        checkpoint.save(None)?;
+    }
+    let extracted = EntryWriter::create(input, output, path, entry)
+        .map_err(entry_error(&entry.name))
+        .and_then(|writer| writer.extract(input, entry, buffers, &mut checkpoint));
+    // Corrupt data will keep failing, so only other errors keep the spool for a retry.
+    let interrupted =
+        matches!(&extracted, Err(error) if error.kind() != io::ErrorKind::InvalidData);
+    if spooled && !interrupted {
+        input.end_unit()?;
+    }
+    extracted
+}
+
 fn read_link_target(
     input: &mut Input,
     entry: &Entry,
-    data_start: u64,
-    input_buffer: &mut [u8],
-    output_buffer: &mut [u8],
+    buffers: &mut Buffers,
 ) -> io::Result<Vec<u8>> {
     let corrupt_entry = || corrupt(format!("`{}` is corrupt", entry.name.escape_debug()));
-    input.seek(SeekFrom::Start(data_start))?;
+    let data_start = read_data_start(input, entry)?;
+    let mut decoder = Decoder::new(input, entry)?;
+    let mut consumed = input.position() - data_start;
+    let mut finished = decoder.is_none();
     let mut data = Vec::with_capacity(entry.size as usize);
-    let mut inflater = (entry.method == DEFLATED).then(Inflater::new);
-    let mut finished = inflater.is_none();
-    let mut consumed = 0;
 
     while consumed < entry.compressed_size {
-        let len = (entry.compressed_size - consumed).min(input_buffer.len() as u64);
-        let read = input.read(&mut input_buffer[..len as usize])?;
+        let len = (entry.compressed_size - consumed).min(BUFFER_LEN as u64);
+        let read = input.read(&mut buffers.input[..len as usize])?;
         if read == 0 {
             return Err(corrupt("the zip ends inside an entry"));
         }
         consumed += read as u64;
 
-        let mut chunk = &input_buffer[..read];
-        let Some(inflater) = &mut inflater else {
+        let mut chunk = &buffers.input[..read];
+        let Some(decoder) = &mut decoder else {
             data.extend_from_slice(chunk);
             continue;
         };
-        let output_buffer = &mut output_buffer[..entry.size as usize + 1 - data.len()];
+        let output = &mut buffers.output[..entry.size as usize + 1 - data.len()];
         while !chunk.is_empty() {
             if finished {
-                return Err(corrupt("the zip has data after a deflate stream"));
+                return Err(corrupt("the zip has data after a compressed stream"));
             }
-            let step = inflater.inflate(chunk, output_buffer, false)?;
+            let step = decoder.decode(chunk, output, false)?;
             if step.consumed == 0 && step.produced == 0 {
-                return Err(corrupt("the zip has an invalid deflate stream"));
+                return Err(corrupt("the zip has an invalid compressed stream"));
             }
-            data.extend_from_slice(&output_buffer[..step.produced]);
+            data.extend_from_slice(&output[..step.produced]);
             if data.len() as u64 > entry.size {
                 return Err(corrupt_entry());
             }
@@ -194,6 +209,20 @@ fn read_link_target(
         return Err(corrupt_entry());
     }
     Ok(data)
+}
+
+struct Buffers {
+    input: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl Buffers {
+    fn new() -> Self {
+        Self {
+            input: vec![0; BUFFER_LEN],
+            output: vec![0; BUFFER_LEN],
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -209,7 +238,21 @@ struct Checkpoint<'a> {
     links: &'a Links,
 }
 
-/// An entry that was being extracted.
+impl Checkpoint<'_> {
+    fn is_due(&self) -> bool {
+        self.checkpoints.is_due()
+    }
+
+    fn save(&mut self, partial: Option<PartialEntry>) -> io::Result<()> {
+        self.checkpoints.save(&State {
+            done: self.done,
+            partial,
+            links: self.links,
+        })
+    }
+}
+
+/// Where extraction stopped inside an entry, enough to resume from there.
 #[derive(Serialize, Deserialize)]
 struct PartialEntry {
     data_start: u64,
@@ -223,7 +266,8 @@ struct PartialEntry {
 
 struct EntryWriter {
     file: OutFile,
-    inflater: Option<Inflater>,
+    /// `None` if the entry is stored.
+    decoder: Option<Decoder>,
     data_start: u64,
     consumed: u64,
     remaining: u64,
@@ -233,16 +277,18 @@ struct EntryWriter {
 
 impl EntryWriter {
     fn create(
+        input: &mut Input,
         output: &mut Output,
         path: &Path,
         entry: &Entry,
-        data_start: u64,
     ) -> io::Result<Self> {
+        let data_start = read_data_start(input, entry)?;
+        let decoder = Decoder::new(input, entry)?;
         Ok(Self {
             file: output.create(path, entry.executable)?,
-            inflater: (entry.method == DEFLATED).then(Inflater::new),
+            decoder,
             data_start,
-            consumed: 0,
+            consumed: input.position() - data_start,
             remaining: entry.size,
             last_byte: 0,
             finished: false,
@@ -259,22 +305,21 @@ impl EntryWriter {
             return None;
         }
 
-        let file = output.reopen(path, partial.written, Some(partial.crc32))?;
-        let inflater = match entry.method {
+        let decoder = match entry.method {
+            STORED => None,
             DEFLATED => {
                 let window = output.read_tail(path, WINDOW_LEN).ok()?;
-                Some(Inflater::resume(
-                    partial.unused_bits,
-                    partial.last_byte,
-                    &window,
-                )?)
+                let deflate =
+                    DeflateDecoder::resume(partial.unused_bits, partial.last_byte, &window)?;
+                Some(Decoder::Deflate(deflate))
             }
-            _ => None,
+            _ => return None,
         };
+        let file = output.reopen(path, partial.written, Some(partial.crc32))?;
 
         Some(Self {
             file,
-            inflater,
+            decoder,
             data_start: partial.data_start,
             consumed: partial.consumed,
             remaining: entry.size.checked_sub(partial.written)?,
@@ -283,27 +328,48 @@ impl EntryWriter {
         })
     }
 
+    fn extract(
+        mut self,
+        input: &mut Input,
+        entry: &Entry,
+        buffers: &mut Buffers,
+        checkpoint: &mut Checkpoint,
+    ) -> io::Result<()> {
+        input.seek(SeekFrom::Start(self.data_start + self.consumed))?;
+        while self.consumed < entry.compressed_size {
+            let len = (entry.compressed_size - self.consumed).min(BUFFER_LEN as u64);
+            let read = input.read(&mut buffers.input[..len as usize])?;
+            if read == 0 {
+                return Err(corrupt("the zip ends inside an entry"));
+            }
+            self.write(&buffers.input[..read], &mut buffers.output, checkpoint)?;
+        }
+        self.finish(entry)
+    }
+
     fn write(
         &mut self,
         mut input: &[u8],
         buffer: &mut [u8],
-        mut checkpoint: Checkpoint,
+        checkpoint: &mut Checkpoint,
     ) -> io::Result<()> {
-        if self.inflater.is_none() {
+        if self.decoder.is_none() {
             self.file.write_all(input)?;
             self.consumed += input.len() as u64;
-            if checkpoint.checkpoints.is_due() {
-                self.save(&mut checkpoint, 0)?;
+            if checkpoint.is_due() {
+                self.save(checkpoint, 0)?;
             }
             return Ok(());
         }
 
         loop {
-            let inflater = self.inflater.as_mut().expect("the entry is deflated");
-            let due = checkpoint.checkpoints.is_due();
+            let decoder = self.decoder.as_mut().expect("the entry is compressed");
+            let due = checkpoint.is_due();
+            // One byte more than expected in order to catch entries larger
+            // than declared.
             let room = usize::try_from(self.remaining.saturating_add(1))
                 .map_or(buffer.len(), |room| room.min(buffer.len()));
-            let step = inflater.inflate(input, &mut buffer[..room], due)?;
+            let step = decoder.decode(input, &mut buffer[..room], due)?;
             self.remaining = self
                 .remaining
                 .checked_sub(step.produced as u64)
@@ -317,42 +383,39 @@ impl EntryWriter {
             input = &input[step.consumed..];
 
             if let Some(bits) = step.boundary.filter(|_| due) {
-                self.save(&mut checkpoint, bits)?;
+                self.save(checkpoint, bits)?;
             }
             let stalled = step.consumed == 0 && step.produced == 0;
             if step.finished || (stalled && input.is_empty()) {
                 break;
             }
             if stalled {
-                return Err(corrupt("the zip has an invalid deflate stream"));
+                return Err(corrupt("the zip has an invalid compressed stream"));
             }
         }
 
         if !input.is_empty() {
-            return Err(corrupt("the zip has data after a deflate stream"));
+            return Err(corrupt("the zip has data after a compressed stream"));
         }
         Ok(())
     }
 
     fn save(&mut self, checkpoint: &mut Checkpoint, unused_bits: u8) -> io::Result<()> {
+        // Flush so `written` includes everything decoded from the `consumed`
+        // input.
         self.file.flush()?;
-        let partial = PartialEntry {
+        checkpoint.save(Some(PartialEntry {
             data_start: self.data_start,
             consumed: self.consumed,
             written: self.file.written(),
             crc32: self.file.crc32(),
             unused_bits,
             last_byte: self.last_byte,
-        };
-        checkpoint.checkpoints.save(&State {
-            done: checkpoint.done,
-            partial: Some(partial),
-            links: checkpoint.links,
-        })
+        }))
     }
 
     fn finish(self, entry: &Entry) -> io::Result<()> {
-        let complete = self.inflater.is_none() || self.finished;
+        let complete = self.decoder.is_none() || self.finished;
         let (written, crc32) = self.file.finish()?;
         if !complete || written != entry.size || crc32 != entry.crc32 {
             let name = entry.name.escape_debug();
@@ -378,25 +441,26 @@ const LOCAL_HEADER_LEN: usize = 30;
 
 const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
+const LZMA: u16 = 14;
 const FLAG_ENCRYPTED: u16 = 1;
+const FLAG_LZMA_END_MARKER: u16 = 1 << 1;
 const FLAG_UTF8: u16 = 1 << 11;
 const HOST_UNIX: u8 = 3;
 const HOST_MACOS: u8 = 19;
 const FILE_TYPE_MASK: u32 = 0o170_000;
 const SYMLINK: u32 = 0o120_000;
 
-/// The central directory.
 struct Archive {
     /// Sorted by `header_offset`.
     entries: Vec<Entry>,
-    /// Where the central directory starts.
+    /// Where the entries' data ends (the central directory starts).
     data_end: u64,
 }
 
 struct Entry {
     name: String,
     method: u16,
-    encrypted: bool,
+    flags: u16,
     crc32: u32,
     compressed_size: u64,
     size: u64,
@@ -407,8 +471,16 @@ struct Entry {
 
 impl Entry {
     fn is_supported(&self) -> bool {
-        let stored = self.method == STORED && self.compressed_size == self.size;
-        (stored || self.method == DEFLATED) && !self.encrypted
+        let method = match self.method {
+            STORED => self.compressed_size == self.size,
+            DEFLATED | LZMA => true,
+            _ => false,
+        };
+        method && self.flags & FLAG_ENCRYPTED == 0
+    }
+
+    fn resumes_midway(&self) -> bool {
+        self.method != LZMA
     }
 }
 
@@ -441,6 +513,8 @@ fn read_range(input: &mut Input, range: Range<u64>) -> io::Result<Vec<u8>> {
 }
 
 fn locate_directory(tail: &[u8], tail_start: u64) -> Option<Range<u64>> {
+    // The comment length must reach the end of the file to avoid a signature
+    // inside the comment being mistaken for the end record.
     let directory_end = (0..=tail.len().checked_sub(DIRECTORY_END_LEN)?)
         .rev()
         .find(|&at| {
@@ -536,7 +610,7 @@ fn parse_entry(directory: &[u8], at: usize) -> Option<(Entry, usize)> {
     let entry = Entry {
         name,
         method: read_u16(directory, at + 10)?,
-        encrypted: flags & FLAG_ENCRYPTED != 0,
+        flags,
         crc32: read_u32(directory, at + 16)?,
         compressed_size,
         size,
@@ -556,7 +630,13 @@ fn read_data_start(input: &mut Input, entry: &Entry) -> io::Result<u64> {
     }
     let name_len = read_u16(&header, 26).expect("the header is complete");
     let extra_len = read_u16(&header, 28).expect("the header is complete");
-    Ok(entry.header_offset + LOCAL_HEADER_LEN as u64 + u64::from(name_len) + u64::from(extra_len))
+
+    // Read instead of seeking so the spool keeps every byte of the entry.
+    let fields_len = u64::from(name_len) + u64::from(extra_len);
+    if io::copy(&mut (&mut *input).take(fields_len), &mut io::sink())? != fields_len {
+        return Err(corrupt("the zip ends inside an entry"));
+    }
+    Ok(input.position())
 }
 
 fn decode_name(name: &[u8], flags: u16, extra: &[u8]) -> String {
@@ -640,6 +720,43 @@ fn read_array<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..)?.first_chunk().copied()
 }
 
+enum Decoder {
+    Deflate(DeflateDecoder),
+    Lzma(LzmaDecoder),
+}
+
+impl Decoder {
+    fn new(input: &mut impl Read, entry: &Entry) -> io::Result<Option<Self>> {
+        Ok(match entry.method {
+            STORED => None,
+            DEFLATED => Some(Self::Deflate(DeflateDecoder::new())),
+            LZMA => Some(Self::Lzma(LzmaDecoder::new(input, entry)?)),
+            _ => return Err(unsupported("the zip has an unknown compression method")),
+        })
+    }
+
+    fn decode(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop_at_boundaries: bool,
+    ) -> io::Result<Step> {
+        match self {
+            Self::Deflate(deflate) => deflate.decode(input, output, stop_at_boundaries),
+            Self::Lzma(lzma) => lzma.decode(input, output),
+        }
+    }
+}
+
+struct Step {
+    consumed: usize,
+    produced: usize,
+    finished: bool,
+    /// The number of bits in the last consumed byte that haven't been decoded
+    /// yet. `None` if decoding cannot be resumed from here.
+    boundary: Option<u8>,
+}
+
 const WINDOW_LEN: u64 = 32 * 1024;
 
 const RAW_DEFLATE: c_int = -15;
@@ -647,16 +764,9 @@ const BLOCK_END: c_int = 128;
 const LAST_BLOCK: c_int = 64;
 const UNUSED_BITS: c_int = 7;
 
-struct Inflater(Box<z_stream>);
+struct DeflateDecoder(Box<z_stream>);
 
-struct Step {
-    consumed: usize,
-    produced: usize,
-    finished: bool,
-    boundary: Option<u8>,
-}
-
-impl Inflater {
+impl DeflateDecoder {
     fn new() -> Self {
         let mut stream = Box::new(z_stream::default());
         // SAFETY: the stream is zeroed as `inflateInit2_` expects.
@@ -668,16 +778,16 @@ impl Inflater {
                 size_of::<z_stream>() as c_int,
             )
         };
-        assert_eq!(code, Z_OK, "creating an inflater failed");
+        assert_eq!(code, Z_OK, "creating a deflate stream failed");
         Self(stream)
     }
 
-    /// Continues a stream from a boundary.
     fn resume(unused_bits: u8, last_byte: u8, window: &[u8]) -> Option<Self> {
-        let mut inflater = Self::new();
-        let stream = &mut *inflater.0;
+        let mut deflate = Self::new();
+        let stream = &mut *deflate.0;
         let bits = c_int::from(unused_bits);
         let prime = c_int::from(last_byte) >> (8 - bits);
+
         // SAFETY: the stream is initialized and `window` is valid for its length.
         unsafe {
             if bits > 0 && inflatePrime(stream, bits, prime) != Z_OK {
@@ -690,10 +800,11 @@ impl Inflater {
                 return None;
             }
         }
-        Some(inflater)
+
+        Some(deflate)
     }
 
-    fn inflate(
+    fn decode(
         &mut self,
         input: &[u8],
         output: &mut [u8],
@@ -724,10 +835,84 @@ impl Inflater {
     }
 }
 
-impl Drop for Inflater {
+impl Drop for DeflateDecoder {
     fn drop(&mut self) {
         // SAFETY: the stream is initialized.
         unsafe { inflateEnd(&mut *self.0) };
+    }
+}
+
+/// The version of the LZMA SDK, the length of the properties and the
+/// actual properties.
+const LZMA_HEADER_LEN: usize = 4 + LZMA_PROPS_SIZE;
+
+/// An LZMA stream. It can't resume midway because its decoder state can't be
+/// saved.
+struct LzmaDecoder {
+    decoder: RawLzma,
+    /// Bytes still to decode if the stream has no end marker. Without one
+    /// the stream is only done once it has produced the entry's size.
+    unmarked_left: Option<u64>,
+}
+
+impl LzmaDecoder {
+    fn new(input: &mut impl Read, entry: &Entry) -> io::Result<Self> {
+        let invalid = || corrupt("the zip has an invalid LZMA header");
+        if entry.compressed_size < LZMA_HEADER_LEN as u64 {
+            return Err(invalid());
+        }
+        let mut header = [0; LZMA_HEADER_LEN];
+        input.read_exact(&mut header)?;
+        let [_, _, len_low, len_high, props @ ..] = header;
+        if usize::from(u16::from_le_bytes([len_low, len_high])) != LZMA_PROPS_SIZE {
+            return Err(invalid());
+        }
+        let props = LzmaProps::parse(&props).map_err(|_| invalid())?;
+
+        // The stream can't look back further than the entry's size, so a
+        // larger window would only waste memory.
+        let window =
+            u32::try_from(entry.size).map_or(props.dict_size(), |size| size.min(props.dict_size()));
+        let props = LzmaProps::new(props.lc(), props.lp(), props.pb(), window)
+            .expect("the properties were parsed");
+        if props.window_len() as u64 > MAX_DECODER_MEMORY {
+            return Err(unsupported(
+                "the zip has an LZMA entry with too large a window",
+            ));
+        }
+
+        Ok(Self {
+            decoder: RawLzma::new(props)?,
+            unmarked_left: (entry.flags & FLAG_LZMA_END_MARKER == 0).then_some(entry.size),
+        })
+    }
+
+    fn decode(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<Step> {
+        let (output, finish) = match self.unmarked_left {
+            Some(left) if left <= output.len() as u64 => {
+                (&mut output[..left as usize], FinishMode::End)
+            }
+            _ => (output, FinishMode::Any),
+        };
+        let progress = self
+            .decoder
+            .decode(input, output, finish)
+            .map_err(|_| corrupt("the zip has an invalid LZMA stream"))?;
+
+        if let Some(left) = &mut self.unmarked_left {
+            *left -= progress.written as u64;
+        }
+        let finished = match progress.status {
+            Status::FinishedWithMark => true,
+            Status::MaybeFinishedWithoutMark => self.unmarked_left == Some(0),
+            _ => false,
+        };
+        Ok(Step {
+            consumed: progress.read,
+            produced: progress.written,
+            finished,
+            boundary: None,
+        })
     }
 }
 
@@ -744,6 +929,7 @@ mod tests {
     };
     use ::zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     use config::paths::DOWNLOAD_STATE_DIR;
+    use lzma_turbo::{LzmaEncProps, LzmaEncoder};
     use std::fs;
 
     const RESUME_SLACK: u64 = 96 * 1024 + METADATA_LEN;
@@ -770,7 +956,6 @@ mod tests {
         writer.write_all(data).unwrap();
     }
 
-    /// Replaces every `from` with the raw bytes `to`.
     fn rename(file: &mut [u8], from: &str, to: &[u8]) {
         let from = from.as_bytes();
         while let Some(at) = file.windows(from.len()).position(|bytes| bytes == from) {
@@ -778,12 +963,10 @@ mod tests {
         }
     }
 
-    /// Overwrites the bytes at `at` in the first entry of the directory.
     fn patch_directory(file: &mut [u8], at: usize, bytes: &[u8]) {
         patch_entry(file, 0, at, bytes);
     }
 
-    /// Overwrites the bytes at `at` in the `index`th entry of the directory.
     fn patch_entry(file: &mut [u8], index: usize, at: usize, bytes: &[u8]) {
         let signature = DIRECTORY_ENTRY_SIGNATURE.to_le_bytes();
         let (entry, _) = file
@@ -793,6 +976,64 @@ mod tests {
             .nth(index)
             .unwrap();
         file[entry + at..][..bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// What 7-Zip 26.06 writes before the properties' length.
+    const LZMA_SDK_VERSION: [u8; 2] = [26, 6];
+
+    fn lzma(data: &[u8], end_marker: bool) -> Vec<u8> {
+        let props = LzmaEncProps::new().with_level(1).with_end_mark(end_marker);
+        let mut encoder = LzmaEncoder::new(&props).unwrap();
+        let stream = encoder.encode_to_vec(data).unwrap();
+        let props_len = (LZMA_PROPS_SIZE as u16).to_le_bytes();
+        [
+            &LZMA_SDK_VERSION[..],
+            &props_len,
+            &encoder.properties(),
+            &stream,
+        ]
+        .concat()
+    }
+
+    /// A zip of LZMA entries. `zip` can't write LZMA, so it stores their data
+    /// and then relabels it.
+    fn lzma_zip(files: &[(&str, &[u8])], end_marker: bool) -> Vec<u8> {
+        let mut file = build(|writer| {
+            for (name, data) in files {
+                add(writer, name, stored(), &lzma(data, end_marker));
+            }
+        });
+        let flags = if end_marker { FLAG_LZMA_END_MARKER } else { 0 };
+        for (index, (_, data)) in files.iter().enumerate() {
+            patch_entry(&mut file, index, 8, &flags.to_le_bytes());
+            patch_entry(&mut file, index, 10, &LZMA.to_le_bytes());
+            patch_entry(&mut file, index, 16, &crc32fast::hash(data).to_le_bytes());
+            patch_entry(&mut file, index, 24, &(data.len() as u32).to_le_bytes());
+        }
+        file
+    }
+
+    /// Where the LZMA header of the first entry starts.
+    fn lzma_header(file: &[u8]) -> usize {
+        let start = [
+            &LZMA_SDK_VERSION[..],
+            &(LZMA_PROPS_SIZE as u16).to_le_bytes(),
+        ]
+        .concat();
+        file.windows(start.len())
+            .position(|bytes| bytes == start)
+            .unwrap()
+    }
+
+    fn lzma_game(end_marker: bool) -> (Vec<u8>, Tree) {
+        let (pak, exe) = (mixed_data(400_000), mixed_data(2_000_000));
+        let files = [
+            ("data/level1.pak", &pak[..]),
+            ("game.exe", &exe[..]),
+            ("data/empty.txt", &[][..]),
+            ("readme.txt", &b"hello"[..]),
+        ];
+        (lzma_zip(&files, end_marker), tree(&files))
     }
 
     fn game() -> (Vec<u8>, Tree) {
@@ -821,6 +1062,52 @@ mod tests {
     fn extracts_stored_and_deflated_files_and_dirs() {
         let (file, tree) = game();
         check_extracts(&file, &tree);
+    }
+
+    #[test]
+    fn extracts_lzma_entries_with_and_without_end_markers() {
+        for end_marker in [true, false] {
+            let (file, tree) = lzma_game(end_marker);
+            check_extracts(&file, &tree);
+        }
+    }
+
+    fn declare_dict_size(file: &mut [u8], dict_size: u32) {
+        let at = lzma_header(file) + 5;
+        file[at..][..4].copy_from_slice(&dict_size.to_le_bytes());
+    }
+
+    #[test]
+    fn extracts_lzma_entries_declaring_a_larger_window_than_they_need() {
+        let mut file = lzma_zip(&[("a.bin", b"hello")], true);
+        declare_dict_size(&mut file, u32::MAX);
+
+        check_extracts(&file, &tree(&[("a.bin", "hello")]));
+    }
+
+    #[test]
+    fn refuses_lzma_entries_needing_a_huge_window() {
+        let mut file = lzma_zip(&[("a.bin", b"hello")], true);
+        declare_dict_size(&mut file, u32::MAX);
+        patch_directory(&mut file, 24, &(u32::MAX - 1).to_le_bytes());
+
+        check_fails(&file, io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn fails_on_an_invalid_lzma_header() {
+        let file = lzma_zip(&[("a.bin", b"hello")], true);
+        let header = lzma_header(&file);
+        let mut cut_short = file.clone();
+        patch_directory(&mut cut_short, 20, &4u32.to_le_bytes());
+        let mut wrong_props_len = file.clone();
+        wrong_props_len[header + 2] = 6;
+        let mut invalid_props = file.clone();
+        invalid_props[header + 4] = 225;
+
+        for file in [cut_short, wrong_props_len, invalid_props] {
+            check_fails(&file, io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
@@ -1046,15 +1333,19 @@ mod tests {
     }
 
     #[test]
-    fn creates_deflated_symlinks() {
-        let mut file = build(|writer| {
+    fn creates_compressed_symlinks() {
+        let deflated = build(|writer| {
             add(writer, "link", deflated(), b"a.txt");
             add(writer, "a.txt", stored(), b"a");
         });
-        patch_directory(&mut file, 5, &[HOST_UNIX]);
-        patch_directory(&mut file, 40, &0o120_777u16.to_le_bytes());
+        let lzma = lzma_zip(&[("link", b"a.txt"), ("a.txt", b"a")], true);
 
-        check_extracts_with_links(&file, &tree(&[("a.txt", "a")]), &[("link", "a.txt")]);
+        for mut file in [deflated, lzma] {
+            patch_directory(&mut file, 5, &[HOST_UNIX]);
+            patch_directory(&mut file, 40, &0o120_777u16.to_le_bytes());
+
+            check_extracts_with_links(&file, &tree(&[("a.txt", "a")]), &[("link", "a.txt")]);
+        }
     }
 
     #[test]
@@ -1204,6 +1495,12 @@ mod tests {
     }
 
     #[test]
+    fn resumes_lzma_entries_without_downloading_them_again() {
+        let (file, tree) = lzma_game(true);
+        check_resumes(&file, &tree, 49_999, METADATA_LEN);
+    }
+
+    #[test]
     fn resumes_after_many_stops() {
         let (file, tree) = game();
         let install = Install::new();
@@ -1274,8 +1571,13 @@ mod tests {
     #[test]
     fn fails_on_corrupt_data() {
         let data = mixed_data(100_000);
-        for options in [stored(), deflated()] {
-            let mut file = build(|writer| add(writer, "a.bin", options, &data));
+        let files = [
+            build(|writer| add(writer, "a.bin", stored(), &data)),
+            build(|writer| add(writer, "a.bin", deflated(), &data)),
+            lzma_zip(&[("a.bin", &data)], true),
+            lzma_zip(&[("a.bin", &data)], false),
+        ];
+        for mut file in files {
             file[20_000] ^= 1;
             check_fails(&file, io::ErrorKind::InvalidData);
         }
@@ -1290,16 +1592,23 @@ mod tests {
     }
 
     #[test]
-    fn stops_an_entry_inflating_past_its_size() {
-        let mut file = build(|writer| add(writer, "bomb.bin", deflated(), &vec![0; 20_000_000]));
-        patch_directory(&mut file, 24, &1_000u32.to_le_bytes());
-        let install = Install::new();
+    fn stops_an_entry_decompressing_past_its_size() {
+        let bomb = vec![0; 5_000_000];
+        let files = [
+            build(|writer| add(writer, "bomb.bin", deflated(), &bomb)),
+            lzma_zip(&[("bomb.bin", &bomb)], true),
+            lzma_zip(&[("bomb.bin", &bomb)], false),
+        ];
+        for mut file in files {
+            patch_directory(&mut file, 24, &1_000u32.to_le_bytes());
+            let install = Install::new();
 
-        let (result, _) = install.extract(&file, "v1", u64::MAX);
+            let (result, _) = install.extract(&file, "v1", u64::MAX);
 
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        let written = fs::metadata(install.path().join("bomb.bin")).unwrap().len();
-        assert!(written <= 1_000, "{written} bytes written");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            let written = fs::metadata(install.path().join("bomb.bin")).unwrap().len();
+            assert!(written <= 1_000, "{written} bytes written");
+        }
     }
 
     #[test]

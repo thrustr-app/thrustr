@@ -31,6 +31,7 @@ const SNIFF_LEN: u64 = 64 * 1024;
 const STORE_BUFFER_LEN: usize = 1024 * 1024;
 const PARTIAL_EXTENSION: &str = "tdownload";
 const MAX_ARCHIVE_DEPTH: usize = 3;
+const MAX_DECODER_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -76,6 +77,7 @@ pub struct Installer {
     stopper: Stopper,
     volumes: Volumes,
     info: Arc<OnceLock<ArchiveInfo>>,
+    // Held only to keep the id claimed until the installer is dropped.
     _claim: Option<Claim>,
 }
 
@@ -121,6 +123,7 @@ impl Installer {
     }
 
     pub fn next(&self) -> impl Future<Output = io::Result<Option<Range>>> + Send + use<> {
+        // The install starts on the first call.
         self.start();
         let pipe = self.stopper.pipe.clone();
         let volumes = self.volumes.clone();
@@ -172,6 +175,8 @@ impl Installer {
 
 impl Drop for Installer {
     fn drop(&mut self) {
+        // Stopping starts as soon as `stop` is called. Dropping its future
+        // only skips waiting for it.
         drop(self.stop());
     }
 }
@@ -189,6 +194,8 @@ pub struct Stopper {
 
 impl Stopper {
     pub fn stop(&self) -> impl Future<Output = ()> + Send + use<> {
+        // A job that never started is finished here, there's nothing to
+        // wait for.
         if self.take_job().is_some() {
             self.pipe.finish(Err(stopped()));
         }
@@ -268,6 +275,7 @@ impl InstallJob {
             pipe: pipe.clone(),
         };
 
+        // Writes can still be queued and fail after the install returns.
         let installed = extraction.install(&self.operation);
         writer.shut_down();
         let installed = installed?;
@@ -338,6 +346,7 @@ impl Extraction {
         let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let path = resolve(file_name)
             .ok_or_else(|| unsupported(format!("`{}` can't be saved", name.escape_debug())))?;
+        // Written under a temporary name and renamed once complete.
         let partial = path.with_added_extension(PARTIAL_EXTENSION);
         let len = input.len();
 
@@ -377,6 +386,8 @@ impl Extraction {
         mut format: &'static Format,
         mut nested: Option<Input>,
     ) -> io::Result<ArchiveInfo> {
+        // An archive holding a single archive is unwrapped up to
+        // `MAX_ARCHIVE_DEPTH` deep.
         loop {
             let Extracted {
                 info,
@@ -421,6 +432,8 @@ impl Extraction {
 
         self.input.progress_to(self.input.len());
         self.checkpoints.nest(path)?;
+        // The nested archive moves to scratch so it isn't left in the target
+        // and a resume can still find it.
         self.stash.fill(&self.output, path)?;
         let stashed = self.file_input(self.stash.open()?)?;
         Ok(Some((format, stashed)))
@@ -542,6 +555,7 @@ impl Volumes {
     /// The volume holding `at`, and where it starts and ends in the source.
     /// Empty volumes are skipped.
     fn locate(&self, at: u64) -> (usize, u64, u64) {
+        // The end of the source belongs to the last volume.
         let volume = (self.0.partition_point(|&start| start <= at) - 1).min(self.0.len() - 2);
         (volume, self.0[volume], self.0[volume + 1])
     }

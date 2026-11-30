@@ -70,6 +70,10 @@ libz-rs-sys = { version = "0.6", default-features = false, features = [
 ] }
 libsqlite3-sys = { version = "0.38", features = ["bundled"] }
 lru = "0.19"
+lzma-turbo = { version = "0.12", default-features = false, features = [
+    "std",
+    "asm",
+] }
 muda = "0.21"
 parking_lot = "0.13"
 paste = "1"
@@ -111,7 +115,9 @@ url = "2"
 wasip3 = { version = "0.10", default-features = false, features = ["std"] }
 wasmtime = "50"
 wasmtime-wasi = { version = "50", default-features = false, features = ["p3"] }
-wasmtime-wasi-http = { version = "50", default-features = false, features = ["p3"] }
+wasmtime-wasi-http = { version = "50", default-features = false, features = [
+    "p3",
+] }
 webp = "0.3"
 winapi-util = "0.1"
 windows-sys = "0.61"

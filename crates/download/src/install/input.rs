@@ -14,6 +14,7 @@ const MAX_CACHED: usize = 16 * 1024 * 1024;
 const PROGRESS_STEP: u64 = 512 * 1024;
 const SPOOL_HEADER_LEN: u64 = 8;
 
+/// Clones share the cache and spool, but each has its own position.
 #[derive(Clone)]
 pub struct Input {
     shared: Arc<Shared>,
@@ -71,7 +72,8 @@ impl Input {
         lock(&self.shared.state).quiet = quiet;
     }
 
-    /// Reads exactly `buf.len()` bytes at `at` quietly.
+    /// Like `read_exact` at `at`, without counting as progress. The bytes stay
+    /// cached.
     pub fn read_quietly(&mut self, at: u64, buf: &mut [u8]) -> io::Result<()> {
         let (quiet, limit) = {
             let mut state = lock(&self.shared.state);
@@ -127,6 +129,7 @@ impl Read for Input {
             return Ok(0);
         }
 
+        // A read never crosses a volume.
         let (_, _, volume_end) = self.shared.volumes.locate(at);
         let len = buf.len().min((volume_end - at) as usize);
         let read = self.shared.read_at(at, volume_end, &mut buf[..len])?;
@@ -151,6 +154,7 @@ impl Seek for Input {
 
 struct Shared {
     pipe: Arc<Pipe>,
+    /// Set when reading a local file instead of the pipe.
     file: Option<File>,
     volumes: Volumes,
     observer: Option<Arc<dyn Observer>>,
@@ -163,6 +167,8 @@ impl Shared {
     /// spooled.
     fn read_at(&self, at: u64, volume_end: u64, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(file) = &self.file {
+            // Reading a local file doesn't wait on the pipe, so check here
+            // whether the install was stopped.
             if self.pipe.is_closed() {
                 return Err(stopped());
             }
@@ -189,6 +195,7 @@ impl Shared {
                     .chain(next_cached)
                     .filter(|&end| end > at)
                     .fold(volume_end, u64::min);
+                // Don't hold the lock while waiting for the download.
                 drop(state);
                 let len = self.pipe.read(at, end, buf)?;
                 state = lock(&self.state);
@@ -211,12 +218,14 @@ impl Shared {
             return;
         }
 
+        // Seeking back doesn't undo progress.
         state.processed = state.processed.max(at);
         if state.processed >= state.reported + PROGRESS_STEP
             || state.processed == self.volumes.len()
         {
             state.reported = state.processed;
             let processed = state.processed;
+            // Notify without holding the lock.
             drop(state);
             if let Some(observer) = &self.observer {
                 observer.progress(processed);
@@ -261,6 +270,7 @@ impl State {
 struct Spool {
     dir: Arc<Dir>,
     path: PathBuf,
+    /// Whether there might be a file to remove. Saves a call when there isn't.
     file_may_exist: bool,
     unit: Option<SpooledUnit>,
 }
@@ -270,6 +280,8 @@ impl Spool {
         let opened = dir.open_with(&path, OpenOptions::new().read(true).write(true));
         let file_may_exist =
             !matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        // A spool left by an earlier run continues if `begin` asks for the
+        // same start.
         let unit = opened.ok().and_then(|file| {
             let file = file.into_std();
             let mut header = [0; SPOOL_HEADER_LEN as usize];
@@ -340,6 +352,8 @@ impl Spool {
     }
 
     fn append(&mut self, at: u64, data: &[u8]) -> io::Result<()> {
+        // Only add data that continues right where the spool ends to avoid
+        // gaps in the spool.
         let Some(unit) = self
             .unit
             .as_mut()
@@ -359,6 +373,7 @@ struct SpooledUnit {
     /// Where the unit starts in the source.
     start: u64,
     len: u64,
+    /// Whether new reads are added to the unit.
     appending: bool,
 }
 

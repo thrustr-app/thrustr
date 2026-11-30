@@ -22,6 +22,7 @@ crc32fast.workspace = true
 fs4.workspace = true
 futures.workspace = true
 libz-rs-sys.workspace = true
+lzma-turbo.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sevenz-turbo.workspace = true
@@ -33,6 +34,7 @@ tracing.workspace = true
 [dev-dependencies]
 artwork.workspace = true
 async-trait.workspace = true
+lzma-turbo = { workspace = true, features = ["enc"] }
 platform = { workspace = true, features = ["testing"] }
 semver.workspace = true
 sevenz-turbo = { workspace = true, features = ["compress"] }

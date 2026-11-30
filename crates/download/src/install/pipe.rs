@@ -8,6 +8,8 @@ use std::{
 };
 
 const MAX_QUEUED: usize = 8 * 1024 * 1024;
+/// If the wanted byte is within this distance ahead of the download, skip to
+/// it rather than starting a new request.
 const MAX_SKIP: u64 = 1024 * 1024;
 
 /// Hands bytes from async feeds to the blocking decode thread.
@@ -52,6 +54,7 @@ impl Pipe {
     /// Blocks until the bytes at `at` arrive and copies what fits into `buf`.
     /// `end` is where the reader expects to stop.
     pub fn read(&self, at: u64, end: u64, buf: &mut [u8]) -> io::Result<usize> {
+        // The range can't be empty as its feed would stop right away.
         let want = (at, end.max(at + 1));
         let mut state = lock(&self.state);
         loop {

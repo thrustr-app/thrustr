@@ -1,5 +1,5 @@
 use super::{
-    ArchiveInfo, Extracted, Format, corrupt, entry_error,
+    ArchiveInfo, Extracted, Format, MAX_DECODER_MEMORY, corrupt, entry_error,
     input::Input,
     layout::{EntryKind, Layout},
     output::{Checkpoints, Links, MAX_LINK_TARGET_LEN, Output, warn_skipped_link},
@@ -27,7 +27,6 @@ pub static FORMAT: Format = Format {
     extract,
 };
 
-const MAX_DECODER_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 const FILE_TYPE_MASK: u32 = 0o170_000;
 const SYMLINK: u32 = 0o120_000;
 const GOVERN_INTERVAL: Duration = Duration::from_millis(50);
@@ -73,7 +72,7 @@ fn extract(
             let Range { start, end } = packed_range(reader.archive(), block);
             let threads = decoder_threads(&reader.archive().blocks[block], cores);
             input.progress_to(start);
-            // A spool resumes only if the run resumes at its block.
+            // The spool only helps if a retry restarts at this block.
             if input.begin_unit(start, end - start)? {
                 checkpoints.save(&State {
                     done: block,
@@ -92,6 +91,7 @@ fn extract(
                         })
                 })
                 .map_err(io_error);
+            // Corrupt data will keep failing, so only other errors keep the spool for a retry.
             let interrupted =
                 matches!(&decoded, Err(error) if error.kind() != io::ErrorKind::InvalidData);
             if !interrupted {
@@ -130,7 +130,6 @@ fn read_archive(input: &mut Input) -> io::Result<Archive> {
     archive.map_err(io_error)
 }
 
-/// Where the block's packed data is in the source.
 fn packed_range(archive: &Archive, block: usize) -> Range<u64> {
     let streams = archive.block_pack_streams(block);
     let start = streams.first().map_or(0, |stream| stream.offset);
@@ -145,6 +144,7 @@ fn decoder_threads(block: &Block, cores: u32) -> u32 {
         .coders
         .iter()
         .any(|coder| coder.encoder_method_id() == EncoderMethod::ID_LZMA2);
+    // LZMA2 starts on one thread and the governor adds more as needed.
     if lzma2 { 1 } else { cores }
 }
 
