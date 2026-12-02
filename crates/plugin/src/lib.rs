@@ -2,7 +2,7 @@ mod manager;
 mod plugin;
 mod service;
 
-pub use service::*;
+pub use service::PluginService;
 
 mod wit {
     use wasmtime::component::bindgen;
@@ -10,13 +10,24 @@ mod wit {
     bindgen!({
         path: "../pdk/wit",
         world: "plugin-host",
+        imports: {
+            "thrustr:plugin/download.[static]installer.install": trappable,
+            "thrustr:plugin/download.[static]installer.inspect": trappable,
+            "thrustr:plugin/download.[method]installer.next": async | store | trappable,
+            "thrustr:plugin/download.[method]installer.feed": async | store | trappable,
+            "thrustr:plugin/download.[method]installer.info": trappable,
+        },
+        with: {
+            "thrustr:plugin/download.reporter": crate::plugin::Reporter,
+            "thrustr:plugin/download.installer": crate::plugin::Installer,
+        },
     });
 
     /// Must match the `package` declaration in `crates/pdk/wit/*.wit`.
     const PACKAGE: &str = "thrustr:plugin";
     const VERSION: &str = "0.1.0";
 
-    pub(crate) fn export_name(interface: &str) -> String {
+    pub fn export_name(interface: &str) -> String {
         format!("{PACKAGE}/{interface}@{VERSION}")
     }
 

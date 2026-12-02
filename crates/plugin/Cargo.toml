@@ -1,7 +1,7 @@
 [package]
 name = "plugin"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -9,7 +9,9 @@ license.workspace = true
 component.workspace = true
 config.workspace = true
 domain.workspace = true
+download.workspace = true
 event.workspace = true
+platform.workspace = true
 runtime.workspace = true
 
 # External
@@ -26,16 +28,24 @@ hyper.workspace = true
 lru.workspace = true
 reqwest.workspace = true
 semver.workspace = true
-serde = { workspace = true, features = ["rc"] }
+serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
-wasmtime = "50"
-wasmtime-wasi = "50"
-wasmtime-wasi-http = "50"
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+wasmtime-wasi-http.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+platform = { workspace = true, features = ["testing"] }
+rand.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
+
+[lints]
+workspace = true

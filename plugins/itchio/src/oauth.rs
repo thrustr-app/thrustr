@@ -1,16 +1,18 @@
-use crate::api;
+use crate::{Result, api};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pdk::{Error, LoginFlow, cache::Cache};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use url::{Url, form_urlencoded};
 
 const AUTHORIZE_URL: &str = "https://itch.io/user/oauth";
 const CLIENT_ID: &str = "85252daf268d27fbefac93e1ac462bfd";
 const REDIRECT_URI: &str = "itch://oauth-callback";
 const SCOPE: &str = "itch";
+const VERIFIER_TTL: Duration = Duration::from_mins(10);
 
-pub fn authorization_flow() -> Result<LoginFlow, Error> {
+pub fn authorization_flow() -> Result<LoginFlow> {
     let state = random_token()?;
     let verifier = random_token()?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
@@ -26,7 +28,7 @@ pub fn authorization_flow() -> Result<LoginFlow, Error> {
         ("code_challenge_method", "S256"),
     ]);
 
-    Cache::set(&verifier_key(&state), &verifier)?;
+    Cache::set_with_ttl(&verifier_key(&state), &verifier, VERIFIER_TTL)?;
 
     Ok(LoginFlow {
         url: url.into(),
@@ -34,7 +36,7 @@ pub fn authorization_flow() -> Result<LoginFlow, Error> {
     })
 }
 
-pub async fn complete(redirect: &str) -> Result<String, Error> {
+pub async fn complete(redirect: &str) -> Result<String> {
     let redirect =
         Url::parse(redirect).map_err(|e| Error::auth(format!("invalid OAuth redirect: {e}")))?;
     let param = |name: &str| {
@@ -48,15 +50,18 @@ pub async fn complete(redirect: &str) -> Result<String, Error> {
         return Err(Error::auth(format!("authorization failed: {error}")));
     }
 
-    let state = param("state").ok_or(Error::auth("OAuth redirect is missing `state`"))?;
-    let verifier: String = Cache::get(&verifier_key(&state))
-        .ok_or(Error::auth("unknown OAuth state, please try again"))?;
-    let code = param("code").ok_or(Error::auth("OAuth redirect is missing `code`"))?;
+    let state = param("state").ok_or_else(|| Error::auth("OAuth redirect is missing `state`"))?;
+    let verifier_key = verifier_key(&state);
+    let verifier: String = Cache::get(&verifier_key)
+        .ok_or_else(|| Error::auth("unknown OAuth state, please try again"))?;
+    Cache::delete(&verifier_key);
+
+    let code = param("code").ok_or_else(|| Error::auth("OAuth redirect is missing `code`"))?;
 
     exchange_code(&code, &verifier).await
 }
 
-async fn exchange_code(code: &str, verifier: &str) -> Result<String, Error> {
+async fn exchange_code(code: &str, verifier: &str) -> Result<String> {
     let body = form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("grant_type", "authorization_code"),
@@ -79,7 +84,7 @@ fn verifier_key(state: &str) -> String {
     format!("oauth/{state}")
 }
 
-fn random_token() -> Result<String, Error> {
+fn random_token() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|e| Error::other(format!("rng failed: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))

@@ -1,16 +1,18 @@
-mod api;
-mod oauth;
-mod zip;
-
-use api::{Build, BuildState, Classification, Storage, Upload, UploadTrait};
+use api::{Build, BuildState, Classification, Client, Storage, Upload, UploadTrait};
 use futures::future;
 use pdk::{
     Auth, ComboboxOption, Config, Error, Game, GameVersion, GameVersionDetails, LoginFlow,
-    LoginRequest, Platform, Plugin, Storefront, config::Config as ConfigStore, kv_store::KvStore,
+    LoginRequest, Platform, Plugin, Reporter, Storefront, config::Config as ConfigStore,
+    download::Operation, kv_store::KvStore,
 };
+use remote_file::RemoteFile;
 use std::collections::HashSet;
 
-type Result<T> = std::result::Result<T, Error>;
+mod api;
+mod oauth;
+mod remote_file;
+
+type Result<T, E = Error> = std::result::Result<T, E>;
 
 const API_KEY: &str = "api_key";
 const CLASSIFICATIONS: &str = "classifications";
@@ -22,7 +24,7 @@ pub struct Itchio;
 #[pdk::export]
 impl Plugin for Itchio {
     async fn init() -> Result<()> {
-        api::profile(&api_key()?).await
+        client()?.profile().await
     }
 }
 
@@ -38,7 +40,7 @@ impl Auth for Itchio {
         };
 
         let api_key = oauth::complete(&callback.url).await?;
-        api::profile(&api_key).await?;
+        Client::new(api_key.clone()).profile().await?;
 
         KvStore::set(API_KEY, &api_key)
     }
@@ -52,7 +54,7 @@ impl Auth for Itchio {
 impl Config for Itchio {
     #[options("collections")]
     async fn collections() -> Result<Vec<ComboboxOption>> {
-        let collections = api::collections(&api_key()?).await?;
+        let collections = client()?.collections().await?;
         Ok(collections
             .into_iter()
             .map(|collection| ComboboxOption {
@@ -66,17 +68,16 @@ impl Config for Itchio {
 #[pdk::export]
 impl Storefront for Itchio {
     async fn games() -> Result<Vec<Game>> {
-        let api_key = api_key()?;
-        let classifications = classifications()?;
-        let collection_ids = collection_ids()?;
+        let client = client()?;
+        let classifications: HashSet<_> = ConfigStore::get_list(CLASSIFICATIONS)?
+            .iter()
+            .map(|value| Classification::parse(value))
+            .collect();
+        let collection_ids = ConfigStore::get_list(COLLECTIONS)?;
 
         let (keys, collections) = futures::try_join!(
-            api::owned_keys(&api_key),
-            future::try_join_all(
-                collection_ids
-                    .into_iter()
-                    .map(|id| api::collection_games(&api_key, id)),
-            ),
+            client.owned_keys(),
+            future::try_join_all(collection_ids.iter().map(|id| client.collection_games(id))),
         )?;
 
         let owned = keys
@@ -93,13 +94,12 @@ impl Storefront for Itchio {
             .collect())
     }
 
-    async fn game_versions(game: Game, path: Vec<String>) -> Result<Vec<GameVersion>> {
-        let api_key = api_key()?;
-        let download_key_id = download_key_id(&game);
+    async fn game_versions(game: Game, version_path: Vec<String>) -> Result<Vec<GameVersion>> {
+        let client = game_client(&game)?;
 
-        match path.as_slice() {
+        match version_path.as_slice() {
             [] => {
-                let uploads = api::uploads(&api_key, &game.lookup_id, download_key_id).await?;
+                let uploads = client.uploads(&game.lookup_id).await?;
                 Ok(uploads
                     .into_iter()
                     .filter(is_installable)
@@ -107,34 +107,31 @@ impl Storefront for Itchio {
                     .collect())
             }
             [upload_id] => {
-                let builds = api::builds(&api_key, upload_id, download_key_id).await?;
+                let builds = client.builds(upload_id).await?;
                 Ok(builds
                     .into_iter()
                     .filter(|build| build.state == BuildState::Completed)
                     .map(build_version)
                     .collect())
             }
-            _ => Err(invalid_path(&path)),
+            _ => Err(invalid_version_path(&version_path)),
         }
     }
 
-    async fn game_version_details(game: Game, path: Vec<String>) -> Result<GameVersionDetails> {
-        let api_key = api_key()?;
-        let download_key_id = download_key_id(&game);
-        let (upload_id, build_id) = match path.as_slice() {
-            [upload_id] => (upload_id.as_str(), None),
-            [upload_id, build_id] => (upload_id.as_str(), Some(build_id.as_str())),
-            _ => return Err(invalid_path(&path)),
-        };
+    async fn game_version_details(
+        game: Game,
+        version_path: Vec<String>,
+    ) -> Result<GameVersionDetails> {
+        let client = game_client(&game)?;
+        let (upload_id, build_id) = parse_version_path(&version_path)?;
 
         let build = async {
             match build_id {
-                Some(id) => api::build(&api_key, id, download_key_id).await.map(Some),
+                Some(id) => client.build(id).await.map(Some),
                 None => Ok(None),
             }
         };
-        let (upload, build) =
-            futures::try_join!(api::upload(&api_key, upload_id, download_key_id), build)?;
+        let (upload, build) = futures::try_join!(client.upload(upload_id), build)?;
 
         let latest = build
             .as_ref()
@@ -142,8 +139,7 @@ impl Storefront for Itchio {
 
         let download_size = build
             .as_ref()
-            .and_then(Build::archive)
-            .map(|archive| archive.size)
+            .and_then(Build::archive_size)
             .or(upload.size.filter(|_| latest));
 
         let install_size = match upload
@@ -151,13 +147,10 @@ impl Storefront for Itchio {
             .filter(|&size| size > 0 && latest)
         {
             Some(size) => Some(size),
-            None if is_zip(&upload) => {
-                zip_extracted_size(&api_key, upload_id, build_id, download_key_id)
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            None => None,
+            None => extracted_size(&client, upload_id, build_id, &operation(&upload))
+                .await
+                .ok()
+                .flatten(),
         };
 
         Ok(GameVersionDetails {
@@ -165,6 +158,41 @@ impl Storefront for Itchio {
             download_size,
         })
     }
+
+    async fn download(game: Game, version_path: Vec<String>, _reporter: &Reporter) -> Result<()> {
+        let client = game_client(&game)?;
+        let (upload_id, build_id) = parse_version_path(&version_path)?;
+        let (upload, mut file) = futures::try_join!(
+            client.upload(upload_id),
+            RemoteFile::open(async || client.download_url(upload_id, build_id).await),
+        )?;
+
+        file.install(&revision(&upload, build_id), &operation(&upload))
+            .await
+    }
+}
+
+fn revision(upload: &Upload, build_id: Option<&str>) -> String {
+    let build_id = build_id
+        .map(str::to_owned)
+        .or(upload.build_id.map(|id| id.to_string()));
+    match build_id {
+        Some(build_id) => format!("build:{build_id}"),
+        None => {
+            let md5 = upload.md5_hash.as_deref().filter(|md5| !md5.is_empty());
+            format!("upload:{}:{}", upload.id, md5.unwrap_or("-"))
+        }
+    }
+}
+
+fn client() -> Result<Client> {
+    let api_key = KvStore::get(API_KEY)?.ok_or_else(|| Error::auth("not logged in"))?;
+    Ok(Client::new(api_key))
+}
+
+fn game_client(game: &Game) -> Result<Client> {
+    let download_key_id = game.external_ids.get(DOWNLOAD_KEY_ID).cloned();
+    Ok(client()?.with_download_key(download_key_id))
 }
 
 fn to_game(game: api::Game, download_key_id: Option<u64>) -> Game {
@@ -229,51 +257,35 @@ fn build_version(build: Build) -> GameVersion {
     }
 }
 
-fn is_zip(upload: &Upload) -> bool {
-    upload.storage == Storage::Build || upload.filename.to_ascii_lowercase().ends_with(".zip")
+fn parse_version_path(version_path: &[String]) -> Result<(&str, Option<&str>)> {
+    match version_path {
+        [upload_id] => Ok((upload_id, None)),
+        [upload_id, build_id] => Ok((upload_id, Some(build_id))),
+        _ => Err(invalid_version_path(version_path)),
+    }
 }
 
-async fn zip_extracted_size(
-    api_key: &str,
+fn invalid_version_path(version_path: &[String]) -> Error {
+    Error::other(format!("unexpected version path {version_path:?}"))
+}
+
+fn operation(upload: &Upload) -> Operation {
+    match upload.storage {
+        Storage::Build => Operation::Extract,
+        _ => Operation::Auto(upload.filename.clone()),
+    }
+}
+
+async fn extracted_size(
+    client: &Client,
     upload_id: &str,
     build_id: Option<&str>,
-    download_key_id: Option<&str>,
+    operation: &Operation,
 ) -> Result<Option<u64>> {
-    let url = match build_id {
-        Some(build_id) => api::build_archive_url(api_key, build_id, download_key_id).await?,
-        None => api::upload_download_url(api_key, upload_id, download_key_id).await?,
-    };
-    zip::extracted_size(async |range: &str| api::fetch_range(&url, range).await).await
-}
-
-fn invalid_path(path: &[String]) -> Error {
-    Error::other(format!("unexpected version path {path:?}"))
-}
-
-fn api_key() -> Result<String> {
-    KvStore::get(API_KEY)?.ok_or_else(|| Error::auth("not logged in"))
-}
-
-fn download_key_id(game: &Game) -> Option<&str> {
-    game.external_ids.get(DOWNLOAD_KEY_ID).map(String::as_str)
-}
-
-fn classifications() -> Result<HashSet<Classification>> {
-    Ok(ConfigStore::get_list(CLASSIFICATIONS)?
-        .iter()
-        .map(|value| Classification::parse(value))
-        .collect())
-}
-
-fn collection_ids() -> Result<Vec<u64>> {
-    ConfigStore::get_list(COLLECTIONS)?
-        .iter()
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| Error::other(format!("invalid collection id `{value}`")))
-        })
-        .collect()
+    let mut file =
+        RemoteFile::open(async || client.download_url(upload_id, build_id).await).await?;
+    let info = file.inspect(operation).await?;
+    Ok(info.and_then(|info| info.extracted_size))
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
