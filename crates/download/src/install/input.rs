@@ -166,12 +166,10 @@ impl Shared {
     /// otherwise from the pipe. What a spooled unit reads from elsewhere is
     /// spooled.
     fn read_at(&self, at: u64, volume_end: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pipe.is_closed() {
+            return Err(stopped());
+        }
         if let Some(file) = &self.file {
-            // Reading a local file doesn't wait on the pipe, so check here
-            // whether the install was stopped.
-            if self.pipe.is_closed() {
-                return Err(stopped());
-            }
             return read_at(file, buf, at);
         }
 
@@ -393,7 +391,7 @@ mod tests {
         sync::Arc,
     };
 
-    fn reading(file: &[u8], read: impl FnOnce(&mut Input) + Send) -> Vec<Range> {
+    fn reading(file: &[u8], read: impl FnOnce(&mut Input) + Send) -> (Vec<Range>, Input) {
         let remote = Remote::new(file, u64::MAX);
         let pipe = Arc::new(Pipe::default());
         let volumes = Volumes::new(&[file.len() as u64]);
@@ -411,7 +409,7 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|panic| resume_unwind(panic));
         });
-        remote.requests()
+        (remote.requests(), input)
     }
 
     #[track_caller]
@@ -433,7 +431,7 @@ mod tests {
     fn the_limit_drops_quiet_reads_past_it() {
         let file = mixed_data(1000);
 
-        let requests = reading(&file, |input| {
+        let (requests, _) = reading(&file, |input| {
             check_reads_quietly(input, &file, 0..10);
             check_reads_quietly(input, &file, 900..1000);
             input.set_limit(Some(500));
@@ -444,17 +442,16 @@ mod tests {
         assert_eq!(requests, [asked(0, 10), asked(900, 1000), asked(900, 1000)]);
     }
 
-    fn from_file(data: &[u8]) -> (Input, Arc<Pipe>) {
+    fn from_file(data: &[u8]) -> Input {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(data).unwrap();
-        let pipe = Arc::new(Pipe::default());
-        (Input::from_file(file, pipe.clone()).unwrap(), pipe)
+        Input::from_file(file, Arc::default()).unwrap()
     }
 
     #[test]
     fn reads_a_file_without_the_pipe() {
         let data = mixed_data(1000);
-        let (mut input, _) = from_file(&data);
+        let mut input = from_file(&data);
 
         check_reads_quietly(&mut input, &data, 900..1000);
         input.seek(SeekFrom::Start(0)).unwrap();
@@ -465,13 +462,25 @@ mod tests {
         assert_eq!(read, data);
     }
 
-    #[test]
-    fn stops_reading_a_file_once_the_pipe_closes() {
-        let (mut input, pipe) = from_file(&mixed_data(1000));
+    #[track_caller]
+    fn check_stops_once_the_pipe_closes(mut input: Input) {
+        input.shared.pipe.close();
 
-        pipe.close();
-
+        input.seek(SeekFrom::Start(0)).unwrap();
         let error = input.read(&mut [0; 10]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn stops_reading_a_file_once_the_pipe_closes() {
+        check_stops_once_the_pipe_closes(from_file(&mixed_data(1000)));
+    }
+
+    #[test]
+    fn stops_reading_cached_bytes_once_the_pipe_closes() {
+        let file = mixed_data(1000);
+        let (_, input) = reading(&file, |input| check_reads_quietly(input, &file, 0..100));
+
+        check_stops_once_the_pipe_closes(input);
     }
 }

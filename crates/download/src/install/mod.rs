@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::Duration,
 };
+use tracing::warn;
 
 mod input;
 mod layout;
@@ -220,9 +221,7 @@ impl Job {
         match self {
             Job::Inspect(operation) => {
                 let mut input = Input::new(pipe.clone(), volumes, None, None);
-                operation_format(&mut input, &operation)?
-                    .map(|format| (format.inspect)(&mut input))
-                    .transpose()
+                Ok(operation_archive(&mut input, &operation)?.map(|archive| archive.info()))
             }
             Job::Install(job) => job.run(pipe, volumes),
         }
@@ -322,8 +321,8 @@ impl Extraction {
             self.checkpoints.start_over();
         }
 
-        match (operation_format(&mut self.input, operation)?, operation) {
-            (Some(format), _) => self.unpack(format, None).map(Some),
+        match (operation_archive(&mut self.input, operation)?, operation) {
+            (Some(archive), _) => self.unpack(archive, None).map(Some),
             (None, Operation::Extract) => Err(unsupported(
                 "the file isn't an archive that can be extracted",
             )),
@@ -383,49 +382,45 @@ impl Extraction {
 
     fn unpack(
         &mut self,
-        mut format: &'static Format,
+        mut archive: Box<dyn Archive>,
         mut nested: Option<Input>,
     ) -> io::Result<ArchiveInfo> {
         // An archive holding a single archive is unwrapped up to
         // `MAX_ARCHIVE_DEPTH` deep.
         loop {
-            let Extracted {
-                info,
-                links,
-                lone_file,
-            } = self.extract(format, nested)?;
+            let info = archive.info();
+            let Extracted { links, lone_file } = self.extract(archive, nested)?;
 
             let deeper = self.checkpoints.level() + 1 < MAX_ARCHIVE_DEPTH;
             let next = match lone_file {
                 Some(path) if deeper => self.open_nested(&path)?,
                 _ => None,
             };
-            let Some((next_format, next_input)) = next else {
+            let Some((next_archive, next_input)) = next else {
                 if !links.is_empty() {
                     self.checkpoints.save_linking(info, &links)?;
                     self.output.create_links(links)?;
                 }
                 return Ok(info);
             };
-            (format, nested) = (next_format, Some(next_input));
+            (archive, nested) = (next_archive, Some(next_input));
         }
     }
 
     fn extract(
         &mut self,
-        format: &'static Format,
+        archive: Box<dyn Archive>,
         mut nested: Option<Input>,
     ) -> io::Result<Extracted> {
         let input = nested.as_mut().unwrap_or(&mut self.input);
-        self.checkpoints.set_format(format.name);
-        let extracted = (format.extract)(input, &mut self.output, &mut self.checkpoints)?;
+        let extracted = archive.extract(input, &mut self.output, &mut self.checkpoints)?;
         input.end_unit()?;
         Ok(extracted)
     }
 
-    fn open_nested(&mut self, path: &Path) -> io::Result<Option<(&'static Format, Input)>> {
+    fn open_nested(&mut self, path: &Path) -> io::Result<Option<(Box<dyn Archive>, Input)>> {
         let mut lone = self.file_input(self.output.open(path)?)?;
-        let Some(format) = auto_format(&mut lone, &path.to_string_lossy())? else {
+        let Some(archive) = auto_archive(&mut lone, &path.to_string_lossy())? else {
             return Ok(None);
         };
         drop(lone);
@@ -436,7 +431,7 @@ impl Extraction {
         // and a resume can still find it.
         self.stash.fill(&self.output, path)?;
         let stashed = self.file_input(self.stash.open()?)?;
-        Ok(Some((format, stashed)))
+        Ok(Some((archive, stashed)))
     }
 
     fn resume_nested(&mut self) -> io::Result<Option<ArchiveInfo>> {
@@ -449,8 +444,8 @@ impl Extraction {
             stashed => stashed?,
         };
         let mut stashed = self.file_input(stashed)?;
-        match detect_format(&mut stashed)? {
-            Some(format) => self.unpack(format, Some(stashed)).map(Some),
+        match open_archive(&mut stashed)? {
+            Some(archive) => self.unpack(archive, Some(stashed)).map(Some),
             None => Ok(None),
         }
     }
@@ -461,7 +456,6 @@ impl Extraction {
 }
 
 struct Extracted {
-    info: ArchiveInfo,
     links: Links,
     lone_file: Option<PathBuf>,
 }
@@ -491,45 +485,64 @@ impl Stash {
 static FORMATS: [&Format; 2] = [&zip::FORMAT, &sevenz::FORMAT];
 
 struct Format {
-    /// Also names its saved state.
-    name: &'static str,
     /// Lowercase file name endings `Operation::Auto` extracts.
     extensions: &'static [&'static str],
     /// Whether an archive starting with these bytes is in this format.
     sniff: fn(&[u8]) -> bool,
-    inspect: fn(&mut Input) -> io::Result<ArchiveInfo>,
-    extract: fn(&mut Input, &mut Output, &mut Checkpoints) -> io::Result<Extracted>,
+    /// Reads the index, failing as `Unsupported` if the archive can't be
+    /// extracted.
+    open: fn(&mut Input) -> io::Result<Box<dyn Archive>>,
 }
 
-fn operation_format(
+trait Archive {
+    fn info(&self) -> ArchiveInfo;
+
+    fn extract(
+        self: Box<Self>,
+        input: &mut Input,
+        output: &mut Output,
+        checkpoints: &mut Checkpoints,
+    ) -> io::Result<Extracted>;
+}
+
+fn operation_archive(
     input: &mut Input,
     operation: &Operation,
-) -> io::Result<Option<&'static Format>> {
+) -> io::Result<Option<Box<dyn Archive>>> {
     match operation {
-        Operation::Extract => detect_format(input),
+        Operation::Extract => open_archive(input),
         Operation::Store(_) => Ok(None),
-        Operation::Auto(name) => auto_format(input, name),
+        Operation::Auto(name) => auto_archive(input, name),
     }
 }
 
-fn auto_format(input: &mut Input, name: &str) -> io::Result<Option<&'static Format>> {
-    let name = name.to_ascii_lowercase();
+fn auto_archive(input: &mut Input, name: &str) -> io::Result<Option<Box<dyn Archive>>> {
+    let lowercase = name.to_ascii_lowercase();
     let named = FORMATS
         .iter()
         .flat_map(|format| format.extensions)
-        .any(|extension| name.ends_with(extension));
-    if named {
-        detect_format(input)
-    } else {
-        Ok(None)
+        .any(|extension| lowercase.ends_with(extension));
+    if !named {
+        return Ok(None);
+    }
+    match open_archive(input) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            warn!("keeping `{}` as is: {error}", name.escape_debug());
+            Ok(None)
+        }
+        opened => opened,
     }
 }
 
-fn detect_format(input: &mut Input) -> io::Result<Option<&'static Format>> {
+fn open_archive(input: &mut Input) -> io::Result<Option<Box<dyn Archive>>> {
     let mut head = vec![0; SNIFF_LEN.min(input.len()) as usize];
     input.read_quietly(0, &mut head)?;
     input.seek(SeekFrom::Start(0))?;
-    Ok(FORMATS.into_iter().find(|format| (format.sniff)(&head)))
+    FORMATS
+        .into_iter()
+        .find(|format| (format.sniff)(&head))
+        .map(|format| (format.open)(input))
+        .transpose()
 }
 
 /// Where each volume starts in the source plus where the last one ends.
@@ -902,6 +915,21 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_feed_after_stopping() {
+        let install = Install::new();
+        let remote = Remote::new(&[0; 1000], u64::MAX);
+        let installer = store(&remote, "game.exe", install.target()).unwrap();
+        block_on(installer.next())
+            .unwrap()
+            .expect("a range was asked for");
+
+        let stopped = installer.stop();
+
+        assert!(installer.feed().is_err(), "a feed started after stopping");
+        block_on(stopped);
+    }
+
+    #[test]
     fn shares_scratch_dir_across_target_dirs() {
         let (install, data) = (Install::new(), mixed_data(10));
         let dirs = [PathBuf::new(), PathBuf::from("a"), Path::new("a").join("b")];
@@ -1028,6 +1056,8 @@ mod tests {
             ("game.zip", zip_of(&files), Some(&tree)),
             ("game.7z", sevenz_of(&files), Some(&tree)),
             ("Game.7Z", sevenz_of(&files), Some(&tree)),
+            ("game.zip", sevenz_of(&files), Some(&tree)),
+            ("game.7z", zip_of(&files), Some(&tree)),
             ("game.7z.exe", sevenz_of(&files), None),
         ] {
             check_auto(name, &file, extracted);
@@ -1123,9 +1153,13 @@ mod tests {
     #[test]
     fn keeps_lone_non_archives() {
         let inner = zip_of(&game());
+        let mut unknown_method = inner.clone();
+        let entry = inner.windows(4).position(|bytes| bytes == b"PK\x01\x02");
+        unknown_method[entry.unwrap() + 10] = 99;
         for (name, data, extracted_as) in [
             ("setup.exe", &inner[..], "setup.exe"),
             ("game.zip", b"MZ not a zip", "game.zip"),
+            ("game.zip", &unknown_method, "game.zip"),
             ("Game/Data/game.zip", &inner, "Data/game.zip"),
         ] {
             check_extracts(&sevenz_of(&[(name, data)]), &tree(&[(extracted_as, data)]));

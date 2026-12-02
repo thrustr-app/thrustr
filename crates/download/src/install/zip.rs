@@ -20,11 +20,9 @@ use std::{
 };
 
 pub static FORMAT: Format = Format {
-    name: "zip",
     extensions: &[".zip"],
     sniff: |head| head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06"),
-    inspect,
-    extract,
+    open: |input| Ok(Box::new(open(input)?)),
 };
 
 const BUFFER_LEN: usize = 256 * 1024;
@@ -32,28 +30,28 @@ const BUFFER_LEN: usize = 256 * 1024;
 const TAIL_LEN: u64 = 256 * 1024;
 const MAX_DIRECTORY_LEN: u64 = 64 * 1024 * 1024;
 
-fn inspect(input: &mut Input) -> io::Result<ArchiveInfo> {
-    Ok(info(&read_archive(input)?))
-}
+impl super::Archive for Archive {
+    fn info(&self) -> ArchiveInfo {
+        ArchiveInfo::from_sizes(self.entries.iter().map(|entry| entry.size))
+    }
 
-fn info(archive: &Archive) -> ArchiveInfo {
-    ArchiveInfo::from_sizes(archive.entries.iter().map(|entry| entry.size))
+    fn extract(
+        self: Box<Self>,
+        input: &mut Input,
+        output: &mut Output,
+        checkpoints: &mut Checkpoints,
+    ) -> io::Result<Extracted> {
+        extract(&self, input, output, checkpoints)
+    }
 }
 
 fn extract(
+    archive: &Archive,
     input: &mut Input,
     output: &mut Output,
     checkpoints: &mut Checkpoints,
 ) -> io::Result<Extracted> {
-    let archive = read_archive(input)?;
-    if archive.entries.iter().any(Entry::is_encrypted) {
-        return Err(encrypted());
-    }
-    if let Some(entry) = archive.entries.iter().find(|entry| !entry.is_supported()) {
-        let name = entry.name.escape_debug();
-        return Err(unsupported(format!("`{name}` can't be extracted")));
-    }
-
+    checkpoints.set_format("zip");
     let layout = Layout::new(
         archive
             .entries
@@ -127,7 +125,6 @@ fn extract(
     }
 
     Ok(Extracted {
-        info: info(&archive),
         links,
         lone_file: layout.into_lone_file(),
     })
@@ -170,46 +167,33 @@ fn read_link_target(
 ) -> io::Result<Vec<u8>> {
     let corrupt_entry = || corrupt(format!("`{}` is corrupt", entry.name.escape_debug()));
     let data_start = read_data_start(input, entry)?;
-    let mut decoder = Decoder::new(input, entry)?;
-    let mut consumed = input.position() - data_start;
-    let mut finished = decoder.is_none();
-    let mut data = Vec::with_capacity(entry.size as usize);
+    let decoder = Decoder::new(input, entry)?;
+    // Symlink targets are short, so their packed data always fits in the
+    // buffer. If it doesn't, the entry is corrupt.
+    let packed_len = entry.compressed_size - (input.position() - data_start);
+    let packed = usize::try_from(packed_len)
+        .ok()
+        .and_then(|len| buffers.input.get_mut(..len))
+        .ok_or_else(corrupt_entry)?;
+    read_exact_or_corrupt(input, packed)?;
 
-    while consumed < entry.compressed_size {
-        let len = (entry.compressed_size - consumed).min(BUFFER_LEN as u64);
-        let read = input.read(&mut buffers.input[..len as usize])?;
-        if read == 0 {
-            return Err(corrupt("the zip ends inside an entry"));
-        }
-        consumed += read as u64;
-
-        let mut chunk = &buffers.input[..read];
-        let Some(decoder) = &mut decoder else {
-            data.extend_from_slice(chunk);
-            continue;
-        };
-        let output = &mut buffers.output[..entry.size as usize + 1 - data.len()];
-        while !chunk.is_empty() {
-            if finished {
-                return Err(corrupt("the zip has data after a compressed stream"));
-            }
-            let step = decoder.decode(chunk, output, false)?;
-            if step.consumed == 0 && step.produced == 0 {
-                return Err(corrupt("the zip has an invalid compressed stream"));
-            }
-            data.extend_from_slice(&output[..step.produced]);
-            if data.len() as u64 > entry.size {
+    let target = match decoder {
+        None => packed,
+        Some(mut decoder) => {
+            // One byte more than expected in order to catch targets larger
+            // than declared.
+            let output = &mut buffers.output[..=entry.size as usize];
+            let step = decoder.decode(packed, output, false)?;
+            if !step.finished || step.consumed != packed.len() {
                 return Err(corrupt_entry());
             }
-            chunk = &chunk[step.consumed..];
-            finished = step.finished;
+            &output[..step.produced]
         }
-    }
-
-    if !finished || data.len() as u64 != entry.size || crc32fast::hash(&data) != entry.crc32 {
+    };
+    if target.len() as u64 != entry.size || crc32fast::hash(target) != entry.crc32 {
         return Err(corrupt_entry());
     }
-    Ok(data)
+    Ok(target.to_vec())
 }
 
 struct Buffers {
@@ -302,21 +286,22 @@ impl EntryWriter {
         entry: &Entry,
         partial: PartialEntry,
     ) -> Option<Self> {
-        if partial.consumed > entry.compressed_size {
+        if !matches!(entry.method, STORED | DEFLATED) || partial.consumed > entry.compressed_size {
             return None;
         }
 
+        // Cut off anything written after the checkpoint before reading it so
+        // Deflate continues from the proper bytes.
+        let file = output.reopen(path, partial.written, Some(partial.crc32))?;
         let decoder = match entry.method {
-            STORED => None,
             DEFLATED => {
                 let window = output.read_tail(path, WINDOW_LEN).ok()?;
                 let deflate =
                     DeflateDecoder::resume(partial.unused_bits, partial.last_byte, &window)?;
                 Some(Decoder::Deflate(deflate))
             }
-            _ => return None,
+            _ => None,
         };
-        let file = output.reopen(path, partial.written, Some(partial.crc32))?;
 
         Some(Self {
             file,
@@ -488,6 +473,18 @@ impl Entry {
     }
 }
 
+fn open(input: &mut Input) -> io::Result<Archive> {
+    let archive = read_archive(input)?;
+    if archive.entries.iter().any(Entry::is_encrypted) {
+        return Err(encrypted());
+    }
+    if let Some(entry) = archive.entries.iter().find(|entry| !entry.is_supported()) {
+        let name = entry.name.escape_debug();
+        return Err(unsupported(format!("`{name}` can't be extracted")));
+    }
+    Ok(archive)
+}
+
 fn read_archive(input: &mut Input) -> io::Result<Archive> {
     let invalid = || corrupt("the zip has no valid directory");
     let file_len = input.len();
@@ -628,7 +625,7 @@ fn parse_entry(directory: &[u8], at: usize) -> Option<(Entry, usize)> {
 fn read_data_start(input: &mut Input, entry: &Entry) -> io::Result<u64> {
     input.seek(SeekFrom::Start(entry.header_offset))?;
     let mut header = [0; LOCAL_HEADER_LEN];
-    input.read_exact(&mut header)?;
+    read_exact_or_corrupt(input, &mut header)?;
     if read_u32(&header, 0) != Some(LOCAL_HEADER_SIGNATURE) {
         return Err(corrupt("the zip has an invalid entry"));
     }
@@ -641,6 +638,13 @@ fn read_data_start(input: &mut Input, entry: &Entry) -> io::Result<u64> {
         return Err(corrupt("the zip ends inside an entry"));
     }
     Ok(input.position())
+}
+
+fn read_exact_or_corrupt(input: &mut impl Read, buf: &mut [u8]) -> io::Result<()> {
+    input.read_exact(buf).map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof => corrupt("the zip ends inside an entry"),
+        _ => error,
+    })
 }
 
 fn decode_name(name: &[u8], flags: u16, extra: &[u8]) -> String {
@@ -866,7 +870,7 @@ impl LzmaDecoder {
             return Err(invalid());
         }
         let mut header = [0; LZMA_HEADER_LEN];
-        input.read_exact(&mut header)?;
+        read_exact_or_corrupt(input, &mut header)?;
         let [_, _, len_low, len_high, props @ ..] = header;
         if usize::from(u16::from_le_bytes([len_low, len_high])) != LZMA_PROPS_SIZE {
             return Err(invalid());
@@ -926,9 +930,9 @@ mod tests {
     use crate::install::{
         Installer, Operation,
         testing::{
-            Install, Remote, Tree, check_extracts, check_extracts_with_links, check_fails,
-            check_only_state_is_kept, check_resumes, check_resumes_with_links, extracted_size,
-            inspect, lose_a_page, made_links, mixed_data, tree,
+            Install, Remote, Tree, check_auto, check_extracts, check_extracts_with_links,
+            check_fails, check_only_state_is_kept, check_resumes, check_resumes_with_links,
+            extracted_size, inspect, lose_a_page, made_links, mixed_data, tree,
         },
     };
     use ::zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -1553,6 +1557,28 @@ mod tests {
         );
     }
 
+    fn write_past_the_checkpoint(path: &Path, data: &[u8]) {
+        let written = fs::metadata(path).unwrap().len() as usize;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&data[written..]).unwrap();
+    }
+
+    #[test]
+    fn resumes_a_deflated_entry_written_past_its_checkpoint() {
+        let (file, tree) = game();
+        let install = Install::new();
+        install.extract(&file, "v1", 600_000).0.unwrap_err();
+        assert!(
+            !install.state()["state"]["partial"].is_null(),
+            "stopped between entries"
+        );
+        write_past_the_checkpoint(&install.path().join("game.exe"), &tree["game.exe"]);
+
+        install.extract(&file, "v1", u64::MAX).0.unwrap();
+
+        assert_eq!(install.tree(), tree);
+    }
+
     #[test]
     fn starts_an_entry_over_if_its_file_is_gone() {
         let (file, tree) = game();
@@ -1651,7 +1677,17 @@ mod tests {
             let error = result.expect_err(entry);
             assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{entry}: {error}");
             assert!(fed <= METADATA_LEN, "{entry}: {fed} bytes downloaded");
+            check_auto("game.zip", &file, None);
         }
+    }
+
+    #[test]
+    fn fails_on_an_entry_past_the_end() {
+        let mut file = build(|writer| add(writer, "a.bin", stored(), b"data"));
+        let end = file.len() as u32;
+        patch_directory(&mut file, 42, &end.to_le_bytes());
+
+        check_fails(&file, io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1816,7 +1852,7 @@ mod tests {
         let mut file = listing(&[10, 20]).build();
         file[DATA_LEN] = 0;
         assert_eq!(
-            inspect(&file).unwrap_err().kind(),
+            inspect(&file, Operation::Extract).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

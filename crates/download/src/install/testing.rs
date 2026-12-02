@@ -98,6 +98,8 @@ pub fn check_auto(name: &str, file: &[u8], extracted: Option<&Tree>) {
 
     let info = install.install(file, Operation::Auto(name.into()));
 
+    let inspected = inspect(file, Operation::Auto(name.into())).unwrap();
+    assert_eq!(inspected, info, "{name}");
     let saved = Tree::from([(name.into(), file.to_vec())]);
     assert_eq!(&install.tree(), extracted.unwrap_or(&saved), "{name}");
     let size = extracted.map(|tree| tree.values().map(|data| data.len() as u64).sum());
@@ -152,15 +154,17 @@ pub fn check_only_state_is_kept(install: &Install) {
     assert_eq!(reserved, Vec::<String>::new());
 }
 
-pub fn inspect(file: &[u8]) -> io::Result<Option<ArchiveInfo>> {
+pub fn inspect(file: &[u8], operation: Operation) -> io::Result<Option<ArchiveInfo>> {
     let remote = Remote::new(file, u64::MAX);
-    let installer = Installer::inspect(&remote.source("v1"), Operation::Extract);
+    let installer = Installer::inspect(&remote.source("v1"), operation);
     remote.serve(&installer)?;
     Ok(installer.info())
 }
 
 pub fn extracted_size(file: &[u8]) -> Option<u64> {
-    let info = inspect(file).unwrap().expect("the file is an archive");
+    let info = inspect(file, Operation::Extract)
+        .unwrap()
+        .expect("the file is an archive");
     info.extracted_size
 }
 
@@ -260,11 +264,16 @@ impl Install {
         install
     }
 
-    pub fn edit_state(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+    pub fn state(&self) -> serde_json::Value {
         let path = self.scratch_file("state").expect("a state was saved");
-        let mut saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    pub fn edit_state(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut saved = self.state();
         edit(&mut saved);
-        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = self.scratch_file("state").unwrap();
+        fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     }
 
     pub fn path(&self) -> &Path {

@@ -31,7 +31,7 @@ impl Pipe {
         match state.want {
             Some(want) => Poll::Ready(Ok(Some(want))),
             None => {
-                state.next_waker = Some(cx.waker().clone());
+                state.next_wakers.register(cx.waker());
                 Poll::Pending
             }
         }
@@ -84,7 +84,7 @@ impl Pipe {
             } else if state.want != Some(want) {
                 state.want = Some(want);
                 state.feed = None;
-                wake(&mut state.next_waker);
+                state.next_wakers.wake();
                 wake(&mut state.feed_waker);
             }
             state = self
@@ -97,10 +97,8 @@ impl Pipe {
     pub fn finish(&self, result: io::Result<()>) {
         let mut state = lock(&self.state);
         state.finished = Some(result);
-        mem::take(&mut state.finish_wakers)
-            .into_iter()
-            .for_each(Waker::wake);
-        wake(&mut state.next_waker);
+        state.finish_wakers.wake();
+        state.next_wakers.wake();
         wake(&mut state.feed_waker);
     }
 
@@ -109,20 +107,17 @@ impl Pipe {
         if state.finished.is_some() {
             return Poll::Ready(());
         }
-
-        let waker = cx.waker();
-        if !state.finish_wakers.iter().any(|w| w.will_wake(waker)) {
-            state.finish_wakers.push(waker.clone());
-        }
+        state.finish_wakers.register(cx.waker());
         Poll::Pending
     }
 
     pub fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
+        state.want = None;
         // Stoppers hold the pipe until the call ends, so free the queue now.
         state.queue = VecDeque::new();
-        wake(&mut state.next_waker);
+        state.next_wakers.wake();
         wake(&mut state.feed_waker);
         self.reader.notify_all();
     }
@@ -197,9 +192,24 @@ struct State {
     queued_at: u64,
     finished: Option<io::Result<()>>,
     closed: bool,
-    next_waker: Option<Waker>,
+    next_wakers: Wakers,
     feed_waker: Option<Waker>,
-    finish_wakers: Vec<Waker>,
+    finish_wakers: Wakers,
+}
+
+#[derive(Default)]
+struct Wakers(Vec<Waker>);
+
+impl Wakers {
+    fn register(&mut self, waker: &Waker) {
+        if !self.0.iter().any(|w| w.will_wake(waker)) {
+            self.0.push(waker.clone());
+        }
+    }
+
+    fn wake(&mut self) {
+        mem::take(&mut self.0).into_iter().for_each(Waker::wake);
+    }
 }
 
 struct Feed {
@@ -293,6 +303,23 @@ mod tests {
 
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
         assert!(pipe.poll_finished(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn wakes_every_task_waiting_for_a_range() {
+        let pipe = Pipe::default();
+        let wakes: [Arc<Wakes>; 2] = Default::default();
+        for wakes in &wakes {
+            let waker = Waker::from(wakes.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(pipe.poll_next(&mut cx).is_pending());
+        }
+
+        pipe.finish(Ok(()));
+
+        for wakes in &wakes {
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[derive(Default)]

@@ -8,8 +8,8 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sevenz_turbo::{
-    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, Block, EncoderMethod, EntryRead, Error,
-    Lzma2Handle, Password,
+    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, Block, Coder, EncoderMethod, EntryRead,
+    Error, Lzma2Handle, Password,
 };
 use std::{
     convert::Infallible,
@@ -22,40 +22,54 @@ use std::{
 use tracing::warn;
 
 pub static FORMAT: Format = Format {
-    name: "7z",
     extensions: &[".7z"],
     sniff: |head| head.starts_with(b"7z\xBC\xAF\x27\x1C"),
-    inspect,
-    extract,
+    open: |input| Ok(Box::new(open(input)?)),
 };
 
 const FILE_TYPE_MASK: u32 = 0o170_000;
 const SYMLINK: u32 = 0o120_000;
 const GOVERN_INTERVAL: Duration = Duration::from_millis(50);
+const DECODABLE_METHODS: &[&[u8]] = &[
+    EncoderMethod::ID_COPY,
+    EncoderMethod::ID_DELTA,
+    EncoderMethod::ID_LZMA,
+    EncoderMethod::ID_LZMA2,
+    EncoderMethod::ID_PPMD,
+    EncoderMethod::ID_BZIP2,
+    EncoderMethod::ID_BCJ2,
+    EncoderMethod::ID_BCJ_X86,
+    EncoderMethod::ID_BCJ_PPC,
+    EncoderMethod::ID_BCJ_IA64,
+    EncoderMethod::ID_BCJ_ARM,
+    EncoderMethod::ID_BCJ_ARM64,
+    EncoderMethod::ID_BCJ_ARM_THUMB,
+    EncoderMethod::ID_BCJ_SPARC,
+    EncoderMethod::ID_BCJ_RISCV,
+];
 
-fn inspect(input: &mut Input) -> io::Result<ArchiveInfo> {
-    Ok(info(&read_archive(input)?))
-}
+impl super::Archive for Archive {
+    fn info(&self) -> ArchiveInfo {
+        ArchiveInfo::from_sizes(self.files.iter().map(|file| file.size))
+    }
 
-fn info(archive: &Archive) -> ArchiveInfo {
-    ArchiveInfo::from_sizes(archive.files.iter().map(|file| file.size))
+    fn extract(
+        self: Box<Self>,
+        input: &mut Input,
+        output: &mut Output,
+        checkpoints: &mut Checkpoints,
+    ) -> io::Result<Extracted> {
+        extract(*self, input, output, checkpoints)
+    }
 }
 
 fn extract(
+    archive: Archive,
     input: &mut Input,
     output: &mut Output,
     checkpoints: &mut Checkpoints,
 ) -> io::Result<Extracted> {
-    let archive = read_archive(input)?;
-    if archive
-        .blocks
-        .iter()
-        .flat_map(|block| &block.coders)
-        .any(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
-    {
-        return Err(encrypted());
-    }
-    let info = info(&archive);
+    checkpoints.set_format("7z");
     let layout = Layout::new(
         archive
             .files
@@ -117,7 +131,6 @@ fn extract(
     })?;
 
     Ok(Extracted {
-        info,
         links,
         lone_file: layout.into_lone_file(),
     })
@@ -127,6 +140,31 @@ fn extract(
 struct State<L = Links> {
     done: usize,
     links: L,
+}
+
+fn open(input: &mut Input) -> io::Result<Archive> {
+    let archive = read_archive(input)?;
+    let undecodable = archive
+        .blocks
+        .iter()
+        .flat_map(|block| &block.coders)
+        .map(Coder::encoder_method_id)
+        .find(|method| !DECODABLE_METHODS.contains(method));
+    if let Some(method) = undecodable {
+        let name = EncoderMethod::by_id(method)
+            .map_or_else(|| format!("{method:?}"), |method| method.name().into());
+        return Err(io_error(Error::UnsupportedCompressionMethod(name)));
+    }
+    let memory = archive
+        .decoder_memory(&ArchiveLimits::memory(MAX_DECODER_MEMORY), 1)
+        .map_err(|coder| io_error(Error::UnsupportedCompressionMethod(coder.to_string())))?;
+    if memory.resident_bytes > MAX_DECODER_MEMORY {
+        return Err(unsupported(format!(
+            "extracting the archive needs {} bytes of memory, more than the {MAX_DECODER_MEMORY} allowed",
+            memory.resident_bytes
+        )));
+    }
+    Ok(archive)
 }
 
 /// Reads the index at the end without it counting as progress.
@@ -268,7 +306,7 @@ fn io_error(error: Error) -> io::Error {
 mod tests {
     use super::lzma2_threads;
     use crate::install::testing::{
-        Install, check_extracts, check_extracts_with_links, check_fails, check_resumes,
+        Install, check_auto, check_extracts, check_extracts_with_links, check_fails, check_resumes,
         check_resumes_with_links, extracted_size, lose_a_page, mixed_data, tree,
     };
     use sevenz_turbo::{
@@ -428,26 +466,75 @@ mod tests {
         check_fails(&file, io::ErrorKind::InvalidData);
     }
 
-    #[test]
-    fn refuses_dictionaries_over_the_memory_cap() {
-        let packed = [0x00];
+    /// A 7z of one file packed with `method`.
+    fn packed_file(method: &[u8], properties: &[u8]) -> Vec<u8> {
         let mut header = vec![0x01, 0x04, 0x06, 0x00, 0x01, 0x09, 0x01, 0x00, 0x07, 0x0B];
-        header.extend([
-            0x01, 0x00, 0x01, 0x21, 0x21, 0x01, 40, 0x0C, 0xF1, 0, 0, 0, 0,
-        ]);
+        header.extend([0x01, 0x00, 0x01]);
+        header.extend(coder(method, properties));
+        header.extend([0x0C, 0xF1, 0, 0, 0, 0]);
         header.extend([
             0x00, 0x00, 0x05, 0x01, 0x11, 0x05, 0x00, b'a', 0, 0, 0, 0x00, 0x00,
         ]);
+        with_header(header)
+    }
+
+    /// A 7z whose header is packed with `method`.
+    fn packed_header(method: &[u8], properties: &[u8]) -> Vec<u8> {
+        let mut header = vec![0x17, 0x06, 0x00, 0x01, 0x09, 0x01, 0x00, 0x07, 0x0B];
+        header.extend([0x01, 0x00, 0x01]);
+        header.extend(coder(method, properties));
+        header.extend([0x0C, 0x05, 0x00, 0x00]);
+        with_header(header)
+    }
+
+    fn coder(method: &[u8], properties: &[u8]) -> Vec<u8> {
+        let mut coder = [&[method.len() as u8], method].concat();
+        if !properties.is_empty() {
+            coder[0] |= 0x20;
+            coder.push(properties.len() as u8);
+            coder.extend(properties);
+        }
+        coder
+    }
+
+    fn with_header(header: Vec<u8>) -> Vec<u8> {
+        let packed = [0x00];
         let mut start = (packed.len() as u64).to_le_bytes().to_vec();
         start.extend((header.len() as u64).to_le_bytes());
         start.extend(crc32fast::hash(&header).to_le_bytes());
         let mut file = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
         file.extend(crc32fast::hash(&start).to_le_bytes());
         file.extend([start, packed.to_vec(), header].concat());
+        file
+    }
 
-        let error = check_fails(&file, io::ErrorKind::InvalidData);
+    #[test]
+    fn refuses_dictionaries_over_the_memory_cap() {
+        let file = packed_file(EncoderMethod::ID_LZMA2, &[40]);
 
-        assert!(error.to_string().contains("MemoryLimited"), "{error}");
+        let error = check_fails(&file, io::ErrorKind::Unsupported);
+
+        assert!(error.to_string().contains("memory"), "{error}");
+        check_auto("game.7z", &file, None);
+    }
+
+    #[test]
+    fn refuses_methods_it_cannot_decode() {
+        for (method, properties, reason) in [
+            (EncoderMethod::ID_DEFLATE, &[][..], "DEFLATE"),
+            (&[0x7F], &[], "[127]"),
+            (EncoderMethod::ID_AES256_SHA256, &[19], "password"),
+        ] {
+            for file in [
+                packed_file(method, properties),
+                packed_header(method, properties),
+            ] {
+                let error = check_fails(&file, io::ErrorKind::Unsupported);
+
+                assert!(error.to_string().contains(reason), "{error}");
+                check_auto("game.7z", &file, None);
+            }
+        }
     }
 
     fn with_attributes(name: &str, attributes: u32) -> ArchiveEntry {
